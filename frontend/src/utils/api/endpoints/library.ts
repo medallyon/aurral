@@ -449,6 +449,9 @@ const FAVORITES_BATCH_SIZE = 100;
 const postLibraryFavorites = (ids: string[], starred: boolean) =>
   parseResponse(libraryClient.favorites.$post({ json: { ids, starred } }));
 
+export const rateLibraryItem = (id: string, rating: number) =>
+  parseResponse(libraryClient.ratings.$post({ json: { id, rating } }));
+
 export const updateLibraryFavorites = (
   ids: string[],
   starred: boolean,

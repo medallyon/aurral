@@ -106,5 +106,5 @@ export function usePlayerFavorite(track: FavoriteTrack) {
     }
   };
 
-  return { active, pending, toggle, name };
+  return { id, active, pending, toggle, name };
 }

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useAudioQueue } from "../contexts/audioQueueContext";
 import { useMediaQuery } from "../hooks/useMediaQuery.ts";
 import { useModalDialog } from "../hooks/useModalDialog.ts";
+import { usePlayerDislike } from "../hooks/usePlayerDislike.ts";
 import { usePlayerFavorite } from "../hooks/usePlayerFavorite.ts";
 import ArtworkImage from "./ArtworkImage";
 import { LibraryItemMenu } from "./LibraryItemMenu";
@@ -19,6 +20,7 @@ import {
   Columns3,
   Drop,
   Heart,
+  ThumbsDown,
   LayoutBottom,
   LayoutRight,
   Minimize,
@@ -172,6 +174,7 @@ type StageProps = { track: PlayerTrack; onLeave: () => void };
 
 function StageMeta({ track, onLeave }: StageProps) {
   const favorite = usePlayerFavorite(track);
+  const dislike = usePlayerDislike(favorite);
   const subtitle = [track.artist, track.album].filter(Boolean).join(" · ");
   const favoriteLabel = favorite?.active ? "Remove from favorites" : "Add to favorites";
   return (
@@ -192,6 +195,17 @@ function StageMeta({ track, onLeave }: StageProps) {
             aria-pressed={favorite.active}
           >
             <Heart aria-hidden="true" fill={favorite.active ? "currentColor" : "none"} />
+          </TooltipButton>
+        ) : null}
+        {dislike ? (
+          <TooltipButton
+            label="Dislike and skip"
+            tooltipPlacement="top"
+            className="btn btn-ghost btn-icon fullscreen-player__favorite fullscreen-player__chrome"
+            onClick={() => void dislike.dislike()}
+            disabled={dislike.pending}
+          >
+            <ThumbsDown aria-hidden="true" />
           </TooltipButton>
         ) : null}
       </div>

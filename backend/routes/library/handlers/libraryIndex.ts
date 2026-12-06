@@ -19,6 +19,7 @@ import {
   getLibraryStars,
   getLibraryFavorites,
   restoreStars,
+  setRating,
   starMany,
   unstarMany,
 } from "../../../services/subsonicLibraryService.ts";
@@ -97,6 +98,11 @@ const pageQuery = v.object({
 const favoritesInput = v.object({
   ids: v.optional(v.array(v.string())),
   starred: v.optional(v.boolean()),
+});
+
+const ratingInput = v.object({
+  id: v.pipe(v.string(), v.regex(/^(artist|album|song):.+/)),
+  rating: v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(5)),
 });
 
 const factory = createFactory<AppEnv>();
@@ -274,5 +280,18 @@ export default new Hono<AppEnv>()
         return c.json({ error: "favorites must list removed favorites to restore" }, 400);
       }
       return c.json({ restoredIds: favorites.map((entry) => entry.id) }, 200);
+    },
+  )
+  .post(
+    "/ratings",
+    requireAuth,
+    requireUserAccount,
+    noCache,
+    validate("json", ratingInput),
+    (c) => {
+      const { id, rating } = c.req.valid("json");
+      if (!setRating(c.var.user, id, rating))
+        return c.json({ error: "Invalid rating target" }, 400);
+      return c.json({ id, rating }, 200);
     },
   );

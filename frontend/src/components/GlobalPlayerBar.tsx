@@ -17,6 +17,7 @@ import {
   Download,
   Ellipsis,
   Heart,
+  ThumbsDown,
   Info,
   Library,
   ListMusic,
@@ -41,6 +42,7 @@ import {
 import { useAudioQueue, useAudioVolume } from "../contexts/audioQueueContext";
 import { useToast } from "../contexts/ToastContext.tsx";
 import { useAuth } from "../contexts/AuthContext.tsx";
+import { usePlayerDislike } from "../hooks/usePlayerDislike.ts";
 import { usePlayerFavorite } from "../hooks/usePlayerFavorite.ts";
 import Tooltip from "./Tooltip";
 import TooltipButton from "./TooltipButton";
@@ -211,6 +213,7 @@ function GlobalPlayerBar({ minimized, onMinimizedChange, rail }: GlobalPlayerBar
   const startRadio = useStartRadio();
   const { addToast } = useToast();
   const favorite = usePlayerFavorite(isActive ? currentTrack : null);
+  const dislike = usePlayerDislike(favorite);
   const { hasPermission } = useAuth();
   const { savingKeys, addTrackToLibrary } = useAddTrackToLibrary();
   const location = useLocation();
@@ -703,6 +706,17 @@ function GlobalPlayerBar({ minimized, onMinimizedChange, rail }: GlobalPlayerBar
                           />
                         </button>
                       ) : null}
+                      {dislike ? (
+                        <button
+                          type="button"
+                          className="now-playing__icon-button"
+                          onClick={() => void dislike.dislike()}
+                          disabled={dislike.pending}
+                          aria-label="Dislike and skip"
+                        >
+                          <ThumbsDown aria-hidden="true" />
+                        </button>
+                      ) : null}
                     </div>
                     {currentTrack.isPreview ? (
                       <div className="global-player__title-row">
@@ -965,6 +979,17 @@ function GlobalPlayerBar({ minimized, onMinimizedChange, rail }: GlobalPlayerBar
                 />
               </TooltipButton>
             )}
+            {dislike ? (
+              <TooltipButton
+                tooltipPlacement="top"
+                label="Dislike and skip"
+                onClick={() => void dislike.dislike()}
+                disabled={dislike.pending}
+                className="btn btn-secondary btn-sm btn-icon global-player__control"
+              >
+                <ThumbsDown className="artist-icon-sm" />
+              </TooltipButton>
+            ) : null}
           </div>
 
           <PlayerSeek variant="bar" />
