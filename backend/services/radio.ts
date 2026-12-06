@@ -425,9 +425,29 @@ function fallbackTracks(limit: number, skipArtistIds: Set<number>) {
     .all(...skip, limit);
 }
 
+const DISLIKED_RATING = 2;
+
+function dislikedTrackKeys(userId: number | null) {
+  if (userId == null) return new Set<string>();
+  return new Set(
+    db
+      .prepare<[number, number], { key: string }>(
+        `SELECT entity_key AS key FROM subsonic_ratings
+         WHERE user_id = ? AND entity_kind = 'song' AND rating <= ?`,
+      )
+      .all(userId, DISLIKED_RATING)
+      .map((row) => row.key),
+  );
+}
+
 function listeningSignals(userId: number | null, now: number) {
   if (userId == null) {
-    return { recent: new Set<number>(), songs: new Set<string>(), artists: new Set<string>() };
+    return {
+      recent: new Set<number>(),
+      songs: new Set<string>(),
+      artists: new Set<string>(),
+      disliked: new Set<string>(),
+    };
   }
   const played = db
     .prepare<[number, number], { trackId: string }>(
@@ -462,6 +482,7 @@ function listeningSignals(userId: number | null, now: number) {
     recent,
     songs: new Set(stars.filter((star) => star.kind === "song").map((star) => star.key)),
     artists: new Set(stars.filter((star) => star.kind === "artist").map((star) => star.key)),
+    disliked: dislikedTrackKeys(userId),
   };
 }
 
@@ -574,7 +595,12 @@ async function pluginRadio({
        GROUP BY track.id`,
     )
     .all(...wanted);
-  const artistOf = new Map(playable.map((track) => [track.trackId, track.artistId]));
+  const disliked = dislikedTrackKeys(userId);
+  const artistOf = new Map(
+    playable
+      .filter((track) => !disliked.has(track.trackKey))
+      .map((track) => [track.trackId, track.artistId]),
+  );
   const seedArtistIds = new Set(resolved.artists.map((artist) => artist.id));
   const blocked = withoutBlockedArtists(
     new Map(playable.map((track) => [track.artistId, 1])),
@@ -653,13 +679,15 @@ export async function radioPicks({
     }
     withoutBlockedArtists(scores, seedArtistIds, userId);
   }
-  const candidates = pool.filter((candidate) => scores.has(candidate.artistId));
+  const signals = listeningSignals(userId, now);
+  const candidates = pool.filter(
+    (candidate) => scores.has(candidate.artistId) && !signals.disliked.has(candidate.trackKey),
+  );
 
   const tracksPerArtist = new Map<number, number>();
   for (const candidate of candidates) {
     tracksPerArtist.set(candidate.artistId, (tracksPerArtist.get(candidate.artistId) ?? 0) + 1);
   }
-  const signals = listeningSignals(userId, now);
   const weightOf = (candidate: Candidate) =>
     ((scores.get(candidate.artistId) ?? FALLBACK_SCORE) *
       (signals.songs.has(candidate.trackKey) ? 2 : 1) *

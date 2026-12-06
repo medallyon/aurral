@@ -349,6 +349,31 @@ test("a blocked similar artist with a big catalog doesn't leave the station empt
   assert.deepEqual(countByArtist(picks), { Tricky: 3 });
 });
 
+test("a radio leaves out tracks the listener rated one or two stars", async () => {
+  const seed = addArtist("Massive Attack", 1);
+  const similar = addArtist("Tricky", 4);
+  const rate = (trackKey: string, rating: number) =>
+    db
+      .prepare(
+        `INSERT INTO subsonic_ratings (user_id, entity_kind, entity_key, rating, updated_at)
+         VALUES (?, 'song', ?, ?, 0)`,
+      )
+      .run(userId, trackKey, rating);
+  rate("track:Tricky:0", 1);
+  rate("track:Tricky:1", 2);
+  rate("track:Tricky:2", 3);
+
+  const picks = await buildRadio({
+    userId,
+    seed: { trackIds: [String(seed.tracks[0]!.id)] },
+    limit: 4,
+    random: seeded(5),
+    similarArtists: async () => [{ mbid: null, name: "Tricky", match: 1 }],
+  });
+
+  assert.deepEqual(picks.toSorted(), [similar.tracks[2]!.id, similar.tracks[3]!.id].toSorted());
+});
+
 test("an artist radio still plays when similar artists can't be reached", async () => {
   addArtist("Massive Attack", 8, [], ["trip hop"]);
   addArtist("Portishead", 4);
