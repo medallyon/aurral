@@ -310,12 +310,14 @@ test("unfavoriting returns the removed stars so restoring keeps their original t
   assert.deepEqual(storedSongs(), []);
 });
 
-test("native ratings set and clear a song rating and reject unknown targets", async () => {
+test("native ratings like, dislike and clear a song rating and reject unknown targets", async () => {
   const song = "song:favorite-track";
   const userRating = () => libraryService.getSong(song, user)?.userRating;
 
   assert.equal((await postLibrary("/ratings", { id: song, rating: 1 })).status, 200);
   assert.equal(userRating(), 1);
+  assert.equal((await postLibrary("/ratings", { id: song, rating: 5 })).status, 200);
+  assert.equal(userRating(), 5);
   assert.equal((await postLibrary("/ratings", { id: song, rating: 0 })).status, 200);
   assert.equal(userRating(), undefined);
 

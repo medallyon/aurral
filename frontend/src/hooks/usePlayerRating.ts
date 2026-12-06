@@ -4,9 +4,10 @@ import { useToast } from "../contexts/ToastContext.tsx";
 import { rateLibraryItem } from "../utils/api/endpoints/library.ts";
 import { getApiErrorText } from "../utils/api/errors.ts";
 
+const LIKED_RATING = 5;
 const DISLIKED_RATING = 1;
 
-export function usePlayerDislike(target: { id: string; name: string } | null) {
+export function usePlayerRating(target: { id: string; name: string } | null) {
   const toast = useToast();
   const { playNext } = useAudioQueue();
   const [pending, setPending] = useState(false);
@@ -14,15 +15,15 @@ export function usePlayerDislike(target: { id: string; name: string } | null) {
   const { id } = target;
   const label = target.name || "this track";
 
-  const dislike = async () => {
+  const rate = async (rating: number, verb: "like" | "dislike") => {
     if (pending) return;
     setPending(true);
     try {
-      await rateLibraryItem(id, DISLIKED_RATING);
-      playNext();
+      await rateLibraryItem(id, rating);
+      if (verb === "dislike") playNext();
       toast.addToast(
         {
-          message: `Disliked ${label}`,
+          message: `${verb === "like" ? "Liked" : "Disliked"} ${label}`,
           action: {
             label: "Undo",
             onClick: async () => {
@@ -30,7 +31,7 @@ export function usePlayerDislike(target: { id: string; name: string } | null) {
                 await rateLibraryItem(id, 0);
               } catch (error) {
                 toast.showError(
-                  `Could not undo the dislike for ${label}. ${getApiErrorText(error, "message") || "Try again."}`,
+                  `Could not undo the ${verb} for ${label}. ${getApiErrorText(error, "message") || "Try again."}`,
                 );
               }
             },
@@ -41,12 +42,16 @@ export function usePlayerDislike(target: { id: string; name: string } | null) {
       );
     } catch (error) {
       toast.showError(
-        `Could not dislike ${label}. Nothing changed. ${getApiErrorText(error, "message") || "Try again."}`,
+        `Could not ${verb} ${label}. Nothing changed. ${getApiErrorText(error, "message") || "Try again."}`,
       );
     } finally {
       setPending(false);
     }
   };
 
-  return { pending, dislike };
+  return {
+    pending,
+    like: () => rate(LIKED_RATING, "like"),
+    dislike: () => rate(DISLIKED_RATING, "dislike"),
+  };
 }

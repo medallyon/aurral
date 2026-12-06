@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { useAudioQueue } from "../contexts/audioQueueContext";
 import { useMediaQuery } from "../hooks/useMediaQuery.ts";
 import { useModalDialog } from "../hooks/useModalDialog.ts";
-import { usePlayerDislike } from "../hooks/usePlayerDislike.ts";
+import { usePlayerRating } from "../hooks/usePlayerRating.ts";
 import { usePlayerFavorite } from "../hooks/usePlayerFavorite.ts";
 import ArtworkImage from "./ArtworkImage";
 import { LibraryItemMenu } from "./LibraryItemMenu";
@@ -21,6 +21,7 @@ import {
   Drop,
   Heart,
   ThumbsDown,
+  ThumbsUp,
   LayoutBottom,
   LayoutRight,
   Minimize,
@@ -174,7 +175,7 @@ type StageProps = { track: PlayerTrack; onLeave: () => void };
 
 function StageMeta({ track, onLeave }: StageProps) {
   const favorite = usePlayerFavorite(track);
-  const dislike = usePlayerDislike(favorite);
+  const rating = usePlayerRating(favorite);
   const subtitle = [track.artist, track.album].filter(Boolean).join(" · ");
   const favoriteLabel = favorite?.active ? "Remove from favorites" : "Add to favorites";
   return (
@@ -197,13 +198,24 @@ function StageMeta({ track, onLeave }: StageProps) {
             <Heart aria-hidden="true" fill={favorite.active ? "currentColor" : "none"} />
           </TooltipButton>
         ) : null}
-        {dislike ? (
+        {rating ? (
+          <TooltipButton
+            label="Like"
+            tooltipPlacement="top"
+            className="btn btn-ghost btn-icon fullscreen-player__favorite fullscreen-player__chrome"
+            onClick={() => void rating.like()}
+            disabled={rating.pending}
+          >
+            <ThumbsUp aria-hidden="true" />
+          </TooltipButton>
+        ) : null}
+        {rating ? (
           <TooltipButton
             label="Dislike and skip"
             tooltipPlacement="top"
             className="btn btn-ghost btn-icon fullscreen-player__favorite fullscreen-player__chrome"
-            onClick={() => void dislike.dislike()}
-            disabled={dislike.pending}
+            onClick={() => void rating.dislike()}
+            disabled={rating.pending}
           >
             <ThumbsDown aria-hidden="true" />
           </TooltipButton>

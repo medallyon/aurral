@@ -18,6 +18,7 @@ import {
   Ellipsis,
   Heart,
   ThumbsDown,
+  ThumbsUp,
   Info,
   Library,
   ListMusic,
@@ -42,7 +43,7 @@ import {
 import { useAudioQueue, useAudioVolume } from "../contexts/audioQueueContext";
 import { useToast } from "../contexts/ToastContext.tsx";
 import { useAuth } from "../contexts/AuthContext.tsx";
-import { usePlayerDislike } from "../hooks/usePlayerDislike.ts";
+import { usePlayerRating } from "../hooks/usePlayerRating.ts";
 import { usePlayerFavorite } from "../hooks/usePlayerFavorite.ts";
 import Tooltip from "./Tooltip";
 import TooltipButton from "./TooltipButton";
@@ -213,7 +214,7 @@ function GlobalPlayerBar({ minimized, onMinimizedChange, rail }: GlobalPlayerBar
   const startRadio = useStartRadio();
   const { addToast } = useToast();
   const favorite = usePlayerFavorite(isActive ? currentTrack : null);
-  const dislike = usePlayerDislike(favorite);
+  const rating = usePlayerRating(favorite);
   const { hasPermission } = useAuth();
   const { savingKeys, addTrackToLibrary } = useAddTrackToLibrary();
   const location = useLocation();
@@ -706,12 +707,23 @@ function GlobalPlayerBar({ minimized, onMinimizedChange, rail }: GlobalPlayerBar
                           />
                         </button>
                       ) : null}
-                      {dislike ? (
+                      {rating ? (
                         <button
                           type="button"
                           className="now-playing__icon-button"
-                          onClick={() => void dislike.dislike()}
-                          disabled={dislike.pending}
+                          onClick={() => void rating.like()}
+                          disabled={rating.pending}
+                          aria-label="Like"
+                        >
+                          <ThumbsUp aria-hidden="true" />
+                        </button>
+                      ) : null}
+                      {rating ? (
+                        <button
+                          type="button"
+                          className="now-playing__icon-button"
+                          onClick={() => void rating.dislike()}
+                          disabled={rating.pending}
                           aria-label="Dislike and skip"
                         >
                           <ThumbsDown aria-hidden="true" />
@@ -979,12 +991,23 @@ function GlobalPlayerBar({ minimized, onMinimizedChange, rail }: GlobalPlayerBar
                 />
               </TooltipButton>
             )}
-            {dislike ? (
+            {rating ? (
+              <TooltipButton
+                tooltipPlacement="top"
+                label="Like"
+                onClick={() => void rating.like()}
+                disabled={rating.pending}
+                className="btn btn-secondary btn-sm btn-icon global-player__control"
+              >
+                <ThumbsUp className="artist-icon-sm" />
+              </TooltipButton>
+            ) : null}
+            {rating ? (
               <TooltipButton
                 tooltipPlacement="top"
                 label="Dislike and skip"
-                onClick={() => void dislike.dislike()}
-                disabled={dislike.pending}
+                onClick={() => void rating.dislike()}
+                disabled={rating.pending}
                 className="btn btn-secondary btn-sm btn-icon global-player__control"
               >
                 <ThumbsDown className="artist-icon-sm" />
