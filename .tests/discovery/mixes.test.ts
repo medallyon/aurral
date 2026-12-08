@@ -189,6 +189,25 @@ test("listening mixes rank Library tracks by when and how often they were played
   assert.equal(synced.tracks[0]?.artistName, "Caribou");
 });
 
+test("mixes leave out tracks the listener rated one or two stars, even once cached", async () => {
+  const boards = addArtist("Boards", 12);
+  boards.tracks.forEach((track, index) =>
+    play(String(track.id), track.title, "Boards", 14 - index, 3),
+  );
+  const onRepeat = async () =>
+    (await getUserMixes(userId, NOW)).find((mix) => mix.id === "on-repeat");
+  assert.equal((await onRepeat())?.trackIds.length, 12);
+
+  db.prepare(
+    `INSERT INTO subsonic_ratings (user_id, entity_kind, entity_key, rating, updated_at)
+     VALUES (?, 'song', ?, ?, 0)`,
+  ).run(userId, "track:Boards:0", 1);
+
+  const expected = boards.tracks.slice(1).map((track) => track.id);
+  assert.deepEqual((await onRepeat())?.trackIds, expected);
+  assert.deepEqual((await getUserMix(userId, "on-repeat", NOW))?.trackIds, expected);
+});
+
 test("Best of leads with Popular songs whatever was played, and ranks by plays without a Popular list", async () => {
   const boards = addArtist("Boards", 12, [], mbidOf("Boards"));
   const caribou = addArtist("Caribou", 12);

@@ -7,6 +7,7 @@ import { getSpotifyImportPlayWeights } from "../spotify/spotifyImport.ts";
 import { buildRadio, radioPicks } from "../radio.ts";
 import { matchesArtistKeys } from "../../../lib/artistMatch.ts";
 import { getBlockedArtistKeys } from "./feedback.ts";
+import { dislikedTrackIds } from "../trackRatings.ts";
 import { DAILY_SEED_ARTISTS, dailyMixGroups, genreGroups } from "./dailyMixGroups.ts";
 import {
   BLEND_MIX_PREFIX,
@@ -898,7 +899,14 @@ const cache = new BoundedMap<number, CachedMixes>(500);
 
 export async function getUserMixes(userId: number, now = Date.now()) {
   const [blends, mixes] = await Promise.all([getUserBlends(userId, now), getOwnMixes(userId, now)]);
-  return blends.mixes.length ? [...mixes, ...blends.mixes] : mixes;
+  const all = blends.mixes.length ? [...mixes, ...blends.mixes] : mixes;
+  const disliked = dislikedTrackIds(userId);
+  return disliked.size ? all.map((mix) => withoutDisliked(mix, disliked)) : all;
+}
+
+function withoutDisliked(mix: Mix, disliked: Set<number>) {
+  if (!mix.trackIds.some((id) => disliked.has(id))) return mix;
+  return { ...mix, trackIds: mix.trackIds.filter((id) => !disliked.has(id)) };
 }
 
 function getOwnMixes(userId: number, now: number) {
@@ -917,6 +925,11 @@ function getOwnMixes(userId: number, now: number) {
 }
 
 export async function getUserMix(userId: number, id: string, now = Date.now()) {
+  const mix = await findUserMix(userId, id, now);
+  return mix && withoutDisliked(mix, dislikedTrackIds(userId));
+}
+
+async function findUserMix(userId: number, id: string, now: number) {
   if (id.startsWith(FRIEND_BLEND_MIX_PREFIX)) {
     const handle = id.slice(FRIEND_BLEND_MIX_PREFIX.length);
     const friend = sharedFriendTracks(userId).find((each) => each.handle === handle);

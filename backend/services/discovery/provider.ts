@@ -39,6 +39,7 @@ import {
   DISCOVERY_QUALITY_ENRICHED,
 } from "./helpers.ts";
 import { getDiscoveryFeedback, type DiscoveryFeedbackEntry } from "./feedback.ts";
+import { dislikedArtists } from "../trackRatings.ts";
 import { getBlockedTagKeys } from "./blockedTags.ts";
 import { genreKey } from "../../../lib/genreKey.ts";
 import {
@@ -328,6 +329,7 @@ const collectUserSeeds = async (user: DiscoveryUser, feedback: DiscoveryFeedback
     excludedKeys: buildArtistMatchKeySet([
       ...feedbackArtists(feedback, "less_like_this"),
       ...feedbackArtists(feedback, "block_artist"),
+      ...dislikedArtists(user.id),
     ]),
   });
 };

@@ -3,6 +3,7 @@ import type { LibraryArtistsRow } from "../db/rows.ts";
 import * as musicData from "./musicDataSource/index.ts";
 import { isSameArtist, matchesArtistKeys } from "../../lib/artistMatch.ts";
 import { getBlockedArtistKeys } from "./discovery/feedback.ts";
+import { dislikedSongKeys } from "./trackRatings.ts";
 import { getBlockedTagKeys, hasBlockedTag } from "./discovery/blockedTags.ts";
 import { discoverLinks } from "./discovery/discoverLinks.ts";
 import { pluginRadioTrackIds, radioPlugin } from "./plugins/pluginRadio.ts";
@@ -425,21 +426,6 @@ function fallbackTracks(limit: number, skipArtistIds: Set<number>) {
     .all(...skip, limit);
 }
 
-const DISLIKED_RATING = 2;
-
-function dislikedTrackKeys(userId: number | null) {
-  if (userId == null) return new Set<string>();
-  return new Set(
-    db
-      .prepare<[number, number], { key: string }>(
-        `SELECT entity_key AS key FROM subsonic_ratings
-         WHERE user_id = ? AND entity_kind = 'song' AND rating <= ?`,
-      )
-      .all(userId, DISLIKED_RATING)
-      .map((row) => row.key),
-  );
-}
-
 function listeningSignals(userId: number | null, now: number) {
   if (userId == null) {
     return {
@@ -482,7 +468,7 @@ function listeningSignals(userId: number | null, now: number) {
     recent,
     songs: new Set(stars.filter((star) => star.kind === "song").map((star) => star.key)),
     artists: new Set(stars.filter((star) => star.kind === "artist").map((star) => star.key)),
-    disliked: dislikedTrackKeys(userId),
+    disliked: dislikedSongKeys(userId),
   };
 }
 
@@ -595,7 +581,7 @@ async function pluginRadio({
        GROUP BY track.id`,
     )
     .all(...wanted);
-  const disliked = dislikedTrackKeys(userId);
+  const disliked = dislikedSongKeys(userId);
   const artistOf = new Map(
     playable
       .filter((track) => !disliked.has(track.trackKey))
