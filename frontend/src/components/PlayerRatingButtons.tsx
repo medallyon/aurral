@@ -34,7 +34,7 @@ export function PlayerRatingButtons({ target, variant }: Props) {
         <button
           type="button"
           className={likeClass}
-          onClick={() => void rating.like()}
+          onClick={rating.like}
           disabled={rating.pending}
           aria-pressed={rating.liked}
           aria-label={likeLabel}
@@ -44,7 +44,7 @@ export function PlayerRatingButtons({ target, variant }: Props) {
         <button
           type="button"
           className={className}
-          onClick={() => void rating.dislike()}
+          onClick={rating.dislike}
           disabled={rating.pending}
           aria-label="Dislike and skip"
         >
@@ -60,7 +60,7 @@ export function PlayerRatingButtons({ target, variant }: Props) {
         tooltipPlacement="top"
         label={likeLabel}
         className={likeClass}
-        onClick={() => void rating.like()}
+        onClick={rating.like}
         disabled={rating.pending}
         aria-pressed={rating.liked}
       >
@@ -70,7 +70,7 @@ export function PlayerRatingButtons({ target, variant }: Props) {
         tooltipPlacement="top"
         label="Dislike and skip"
         className={className}
-        onClick={() => void rating.dislike()}
+        onClick={rating.dislike}
         disabled={rating.pending}
       >
         <ThumbsDown aria-hidden="true" className={icon} />

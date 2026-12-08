@@ -68,7 +68,12 @@ export function usePlayerRating(target: { id: string; name: string } | null) {
   return {
     pending,
     liked,
-    like: () => (liked ? rate(0, "unlike") : rate(LIKED_RATING, "like")),
-    dislike: () => rate(DISLIKED_RATING, "dislike"),
+    // rate() reports its own failures in a toast.
+    like: () => {
+      (liked ? rate(0, "unlike") : rate(LIKED_RATING, "like")).catch(() => {});
+    },
+    dislike: () => {
+      rate(DISLIKED_RATING, "dislike").catch(() => {});
+    },
   };
 }
