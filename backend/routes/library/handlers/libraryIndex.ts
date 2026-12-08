@@ -18,6 +18,7 @@ import {
 import {
   getLibraryStars,
   getLibraryFavorites,
+  getRating,
   restoreStars,
   setRating,
   starMany,
@@ -100,8 +101,10 @@ const favoritesInput = v.object({
   starred: v.optional(v.boolean()),
 });
 
+const ratingTarget = v.pipe(v.string(), v.regex(/^(artist|album|song):.+/));
+
 const ratingInput = v.object({
-  id: v.pipe(v.string(), v.regex(/^(artist|album|song):.+/)),
+  id: ratingTarget,
   rating: v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(5)),
 });
 
@@ -280,6 +283,17 @@ export default new Hono<AppEnv>()
         return c.json({ error: "favorites must list removed favorites to restore" }, 400);
       }
       return c.json({ restoredIds: favorites.map((entry) => entry.id) }, 200);
+    },
+  )
+  .get(
+    "/ratings",
+    requireAuth,
+    requireUserAccount,
+    noCache,
+    validate("query", v.object({ id: ratingTarget })),
+    (c) => {
+      const { id } = c.req.valid("query");
+      return c.json({ id, rating: getRating(c.var.user, id) }, 200);
     },
   )
   .post(

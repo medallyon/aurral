@@ -200,13 +200,14 @@ function StageMeta({ track, onLeave }: StageProps) {
         ) : null}
         {rating ? (
           <TooltipButton
-            label="Like"
+            label={rating.liked ? "Remove like" : "Like"}
             tooltipPlacement="top"
-            className="btn btn-ghost btn-icon fullscreen-player__favorite fullscreen-player__chrome"
+            className={`btn btn-ghost btn-icon fullscreen-player__favorite fullscreen-player__chrome${rating.liked ? " is-active" : ""}`}
             onClick={() => void rating.like()}
             disabled={rating.pending}
+            aria-pressed={rating.liked}
           >
-            <ThumbsUp aria-hidden="true" />
+            <ThumbsUp aria-hidden="true" fill={rating.liked ? "currentColor" : "none"} />
           </TooltipButton>
         ) : null}
         {rating ? (

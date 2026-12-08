@@ -713,9 +713,13 @@ function GlobalPlayerBar({ minimized, onMinimizedChange, rail }: GlobalPlayerBar
                           className="now-playing__icon-button"
                           onClick={() => void rating.like()}
                           disabled={rating.pending}
-                          aria-label="Like"
+                          aria-pressed={rating.liked}
+                          aria-label={rating.liked ? "Remove like" : "Like"}
                         >
-                          <ThumbsUp aria-hidden="true" />
+                          <ThumbsUp
+                            aria-hidden="true"
+                            fill={rating.liked ? "currentColor" : "none"}
+                          />
                         </button>
                       ) : null}
                       {rating ? (
@@ -994,12 +998,16 @@ function GlobalPlayerBar({ minimized, onMinimizedChange, rail }: GlobalPlayerBar
             {rating ? (
               <TooltipButton
                 tooltipPlacement="top"
-                label="Like"
+                label={rating.liked ? "Remove like" : "Like"}
+                aria-pressed={rating.liked}
                 onClick={() => void rating.like()}
                 disabled={rating.pending}
                 className="btn btn-secondary btn-sm btn-icon global-player__control"
               >
-                <ThumbsUp className="artist-icon-sm" />
+                <ThumbsUp
+                  className="artist-icon-sm"
+                  fill={rating.liked ? "currentColor" : "none"}
+                />
               </TooltipButton>
             ) : null}
             {rating ? (

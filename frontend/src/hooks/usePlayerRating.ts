@@ -1,37 +1,50 @@
 import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useAudioQueue } from "../contexts/audioQueueContext";
 import { useToast } from "../contexts/ToastContext.tsx";
-import { rateLibraryItem } from "../utils/api/endpoints/library.ts";
+import { queryClient } from "../queryClient.ts";
+import { libraryRatingQueryOptions, rateLibraryItem } from "../utils/api/endpoints/library.ts";
 import { getApiErrorText } from "../utils/api/errors.ts";
 
 const LIKED_RATING = 5;
 const DISLIKED_RATING = 1;
+const LIKED_FROM = 4;
 
 export function usePlayerRating(target: { id: string; name: string } | null) {
   const toast = useToast();
   const { playNext } = useAudioQueue();
   const [pending, setPending] = useState(false);
-  if (!target?.id.startsWith("song:")) return null;
-  const { id } = target;
+  const id = target?.id.startsWith("song:") ? target.id : null;
+  const options = libraryRatingQueryOptions(id ?? "none");
+  const { data } = useQuery({ ...options, enabled: id !== null });
+  if (id === null || !target) return null;
   const label = target.name || "this track";
+  const current = data?.rating ?? 0;
+  const liked = current >= LIKED_FROM;
 
-  const rate = async (rating: number, verb: "like" | "dislike") => {
+  const save = async (rating: number) => {
+    await rateLibraryItem(id, rating);
+    queryClient.setQueryData(options.queryKey, { id, rating });
+  };
+
+  const rate = async (rating: number, verb: "like" | "dislike" | "unlike") => {
     if (pending) return;
     setPending(true);
     try {
-      await rateLibraryItem(id, rating);
+      await save(rating);
       if (verb === "dislike") playNext();
+      const message = { like: "Liked", dislike: "Disliked", unlike: "Removed like from" }[verb];
       toast.addToast(
         {
-          message: `${verb === "like" ? "Liked" : "Disliked"} ${label}`,
+          message: `${message} ${label}`,
           action: {
             label: "Undo",
             onClick: async () => {
               try {
-                await rateLibraryItem(id, 0);
+                await save(current);
               } catch (error) {
                 toast.showError(
-                  `Could not undo the ${verb} for ${label}. ${getApiErrorText(error, "message") || "Try again."}`,
+                  `Could not undo that for ${label}. ${getApiErrorText(error, "message") || "Try again."}`,
                 );
               }
             },
@@ -51,7 +64,8 @@ export function usePlayerRating(target: { id: string; name: string } | null) {
 
   return {
     pending,
-    like: () => rate(LIKED_RATING, "like"),
+    liked,
+    like: () => (liked ? rate(0, "unlike") : rate(LIKED_RATING, "like")),
     dislike: () => rate(DISLIKED_RATING, "dislike"),
   };
 }

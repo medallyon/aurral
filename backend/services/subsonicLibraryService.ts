@@ -1855,6 +1855,18 @@ const deleteRatingStmt = db.prepare<[number, string, string]>(
   "DELETE FROM subsonic_ratings WHERE user_id = ? AND entity_kind = ? AND entity_key = ?",
 );
 
+const userRatingStmt = db.prepare<[number, string, string], { rating: number }>(
+  "SELECT rating FROM subsonic_ratings WHERE user_id = ? AND entity_kind = ? AND entity_key = ?",
+);
+
+export function getRating(user: SubsonicUser, value: string) {
+  const target = starTarget(value);
+  if (!target || !user?.id) return 0;
+  const [row] = libraryStarRows(user, [{ entity_kind: target.kind, entity_key: target.key }]);
+  if (!row) return 0;
+  return userRatingStmt.get(user.id, row.entity_kind, row.entity_key)?.rating ?? 0;
+}
+
 export function setRating(user: SubsonicUser, value: string, rating: number) {
   const target = starTarget(value);
   if (!target || !user?.id) return false;

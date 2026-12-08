@@ -313,13 +313,22 @@ test("unfavoriting returns the removed stars so restoring keeps their original t
 test("native ratings like, dislike and clear a song rating and reject unknown targets", async () => {
   const song = "song:favorite-track";
   const userRating = () => libraryService.getSong(song, user)?.userRating;
+  const shownRating = async () => {
+    const response = await library(user).request(`/library/ratings?id=${encodeURIComponent(song)}`);
+    const body: unknown = await response.json();
+    assert.ok(body && typeof body === "object" && "rating" in body);
+    return body.rating;
+  };
 
+  assert.equal(await shownRating(), 0);
   assert.equal((await postLibrary("/ratings", { id: song, rating: 1 })).status, 200);
   assert.equal(userRating(), 1);
   assert.equal((await postLibrary("/ratings", { id: song, rating: 5 })).status, 200);
   assert.equal(userRating(), 5);
+  assert.equal(await shownRating(), 5);
   assert.equal((await postLibrary("/ratings", { id: song, rating: 0 })).status, 200);
   assert.equal(userRating(), undefined);
+  assert.equal(await shownRating(), 0);
 
   assert.equal((await postLibrary("/ratings", { id: "song:missing", rating: 1 })).status, 400);
   assert.equal((await postLibrary("/ratings", { id: song, rating: 6 })).status, 400);
