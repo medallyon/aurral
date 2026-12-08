@@ -17,8 +17,6 @@ import {
   Download,
   Ellipsis,
   Heart,
-  ThumbsDown,
-  ThumbsUp,
   Info,
   Library,
   ListMusic,
@@ -43,10 +41,10 @@ import {
 import { useAudioQueue, useAudioVolume } from "../contexts/audioQueueContext";
 import { useToast } from "../contexts/ToastContext.tsx";
 import { useAuth } from "../contexts/AuthContext.tsx";
-import { usePlayerRating } from "../hooks/usePlayerRating.ts";
 import { usePlayerFavorite } from "../hooks/usePlayerFavorite.ts";
 import Tooltip from "./Tooltip";
 import TooltipButton from "./TooltipButton";
+import { PlayerRatingButtons } from "./PlayerRatingButtons.tsx";
 import { LibraryItemMenu, type LibraryMenuItem } from "./LibraryItemMenu";
 import { UpNextQueue, type PlayerRailState } from "./PlayerQueue";
 import PlayerLyrics from "./PlayerLyrics";
@@ -214,7 +212,6 @@ function GlobalPlayerBar({ minimized, onMinimizedChange, rail }: GlobalPlayerBar
   const startRadio = useStartRadio();
   const { addToast } = useToast();
   const favorite = usePlayerFavorite(isActive ? currentTrack : null);
-  const rating = usePlayerRating(favorite);
   const { hasPermission } = useAuth();
   const { savingKeys, addTrackToLibrary } = useAddTrackToLibrary();
   const location = useLocation();
@@ -707,32 +704,7 @@ function GlobalPlayerBar({ minimized, onMinimizedChange, rail }: GlobalPlayerBar
                           />
                         </button>
                       ) : null}
-                      {rating ? (
-                        <button
-                          type="button"
-                          className="now-playing__icon-button"
-                          onClick={() => void rating.like()}
-                          disabled={rating.pending}
-                          aria-pressed={rating.liked}
-                          aria-label={rating.liked ? "Remove like" : "Like"}
-                        >
-                          <ThumbsUp
-                            aria-hidden="true"
-                            fill={rating.liked ? "currentColor" : "none"}
-                          />
-                        </button>
-                      ) : null}
-                      {rating ? (
-                        <button
-                          type="button"
-                          className="now-playing__icon-button"
-                          onClick={() => void rating.dislike()}
-                          disabled={rating.pending}
-                          aria-label="Dislike and skip"
-                        >
-                          <ThumbsDown aria-hidden="true" />
-                        </button>
-                      ) : null}
+                      <PlayerRatingButtons target={favorite} variant="sheet" />
                     </div>
                     {currentTrack.isPreview ? (
                       <div className="global-player__title-row">
@@ -995,32 +967,7 @@ function GlobalPlayerBar({ minimized, onMinimizedChange, rail }: GlobalPlayerBar
                 />
               </TooltipButton>
             )}
-            {rating ? (
-              <TooltipButton
-                tooltipPlacement="top"
-                label={rating.liked ? "Remove like" : "Like"}
-                aria-pressed={rating.liked}
-                onClick={() => void rating.like()}
-                disabled={rating.pending}
-                className="btn btn-secondary btn-sm btn-icon global-player__control"
-              >
-                <ThumbsUp
-                  className="artist-icon-sm"
-                  fill={rating.liked ? "currentColor" : "none"}
-                />
-              </TooltipButton>
-            ) : null}
-            {rating ? (
-              <TooltipButton
-                tooltipPlacement="top"
-                label="Dislike and skip"
-                onClick={() => void rating.dislike()}
-                disabled={rating.pending}
-                className="btn btn-secondary btn-sm btn-icon global-player__control"
-              >
-                <ThumbsDown className="artist-icon-sm" />
-              </TooltipButton>
-            ) : null}
+            <PlayerRatingButtons target={favorite} variant="bar" />
           </div>
 
           <PlayerSeek variant="bar" />

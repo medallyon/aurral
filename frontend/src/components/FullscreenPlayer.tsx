@@ -3,7 +3,6 @@ import { createPortal } from "react-dom";
 import { useAudioQueue } from "../contexts/audioQueueContext";
 import { useMediaQuery } from "../hooks/useMediaQuery.ts";
 import { useModalDialog } from "../hooks/useModalDialog.ts";
-import { usePlayerRating } from "../hooks/usePlayerRating.ts";
 import { usePlayerFavorite } from "../hooks/usePlayerFavorite.ts";
 import ArtworkImage from "./ArtworkImage";
 import { LibraryItemMenu } from "./LibraryItemMenu";
@@ -14,14 +13,13 @@ import { PlayerMiniProgress, PlayerSeek } from "./PlayerProgress";
 import { UpNextQueue } from "./PlayerQueue";
 import PlayerVisualizer, { type VisualizerMode, type VisualizerScene } from "./PlayerVisualizer";
 import TooltipButton from "./TooltipButton";
+import { PlayerRatingButtons } from "./PlayerRatingButtons.tsx";
 import {
   Activity,
   Ban,
   Columns3,
   Drop,
   Heart,
-  ThumbsDown,
-  ThumbsUp,
   LayoutBottom,
   LayoutRight,
   Minimize,
@@ -175,7 +173,6 @@ type StageProps = { track: PlayerTrack; onLeave: () => void };
 
 function StageMeta({ track, onLeave }: StageProps) {
   const favorite = usePlayerFavorite(track);
-  const rating = usePlayerRating(favorite);
   const subtitle = [track.artist, track.album].filter(Boolean).join(" · ");
   const favoriteLabel = favorite?.active ? "Remove from favorites" : "Add to favorites";
   return (
@@ -198,29 +195,7 @@ function StageMeta({ track, onLeave }: StageProps) {
             <Heart aria-hidden="true" fill={favorite.active ? "currentColor" : "none"} />
           </TooltipButton>
         ) : null}
-        {rating ? (
-          <TooltipButton
-            label={rating.liked ? "Remove like" : "Like"}
-            tooltipPlacement="top"
-            className={`btn btn-ghost btn-icon fullscreen-player__favorite fullscreen-player__chrome${rating.liked ? " is-active" : ""}`}
-            onClick={() => void rating.like()}
-            disabled={rating.pending}
-            aria-pressed={rating.liked}
-          >
-            <ThumbsUp aria-hidden="true" fill={rating.liked ? "currentColor" : "none"} />
-          </TooltipButton>
-        ) : null}
-        {rating ? (
-          <TooltipButton
-            label="Dislike and skip"
-            tooltipPlacement="top"
-            className="btn btn-ghost btn-icon fullscreen-player__favorite fullscreen-player__chrome"
-            onClick={() => void rating.dislike()}
-            disabled={rating.pending}
-          >
-            <ThumbsDown aria-hidden="true" />
-          </TooltipButton>
-        ) : null}
+        <PlayerRatingButtons target={favorite} variant="fullscreen" />
       </div>
       {subtitle ? <p className="fullscreen-player__subtitle">{subtitle}</p> : null}
     </div>

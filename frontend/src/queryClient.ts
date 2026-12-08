@@ -134,7 +134,6 @@ export const queryKeys = {
   ],
   libraryLookup: (id: string): QueryKey => ["library", "lookup", id],
   libraryArtistPlays: (artistId: string): QueryKey => ["library", "artist-plays", artistId],
-  libraryRating: (id: string): QueryKey => ["library", "rating", id],
   libraryLookupBatch: (ids: string[]): QueryKey => ["library", "lookup-batch", [...ids].sort()],
   libraryViewPrefix: LIBRARY_VIEW_QUERY_KEY,
   libraryPagePrefix: LIBRARY_PAGE_QUERY_KEY,

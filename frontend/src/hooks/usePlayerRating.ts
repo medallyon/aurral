@@ -3,7 +3,10 @@ import { useQuery } from "@tanstack/react-query";
 import { useAudioQueue } from "../contexts/audioQueueContext";
 import { useToast } from "../contexts/ToastContext.tsx";
 import { queryClient } from "../queryClient.ts";
-import { libraryRatingQueryOptions, rateLibraryItem } from "../utils/api/endpoints/library.ts";
+import {
+  libraryRatingQueryOptions,
+  rateLibraryItem,
+} from "../utils/api/endpoints/libraryRatings.ts";
 import { getApiErrorText } from "../utils/api/errors.ts";
 
 const LIKED_RATING = 5;

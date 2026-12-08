@@ -449,17 +449,6 @@ const FAVORITES_BATCH_SIZE = 100;
 const postLibraryFavorites = (ids: string[], starred: boolean) =>
   parseResponse(libraryClient.favorites.$post({ json: { ids, starred } }));
 
-export const libraryRatingQueryOptions = (id: string) =>
-  queryOptions({
-    queryKey: queryKeys.libraryRating(id),
-    queryFn: ({ signal }) =>
-      parseResponse(libraryClient.ratings.$get({ query: { id } }, { init: { signal } })),
-    staleTime: 30_000,
-  });
-
-export const rateLibraryItem = (id: string, rating: number) =>
-  parseResponse(libraryClient.ratings.$post({ json: { id, rating } }));
-
 export const updateLibraryFavorites = (
   ids: string[],
   starred: boolean,
