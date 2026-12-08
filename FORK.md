@@ -16,7 +16,7 @@ Fork of [lklynet/aurral](https://github.com/lklynet/aurral) with track likes and
 
 ## Keeping merges clean
 
-The fork's code lives in its own files. Upstream files get only an import and one line each:
+The fork's code lives in its own files. Upstream files get only an import and a few lines each:
 
 | Own file                                                                                   | Seam in upstream code                                                                     |
 | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
