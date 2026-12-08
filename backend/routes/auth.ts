@@ -27,9 +27,9 @@ import { hashPassword, verifyPassword, needsRehash } from "../services/passwordH
 import { validate } from "../middleware/validate.ts";
 import type { AppEnv } from "../middleware/requestUser.ts";
 import {
-  OIDC_APP_REDIRECTS,
   clearedOidcTransactionCookie,
   exchangeOidcCallback,
+  isAllowedOidcAppRedirect,
   isOidcOnly,
   startOidcLogin,
 } from "../services/oidcAuth.ts";
@@ -86,7 +86,7 @@ const oidcExchangeBody = v.object({
 });
 const oidcLoginQuery = v.pipe(
   v.object({
-    app_redirect: v.optional(v.picklist(OIDC_APP_REDIRECTS)),
+    app_redirect: v.optional(v.pipe(v.string(), v.check(isAllowedOidcAppRedirect))),
     code_challenge: v.optional(v.pipe(v.string(), v.regex(/^[\w-]{43}$/))),
   }),
   v.check(
@@ -400,10 +400,7 @@ export default new Hono<AppEnv>()
     const host = forwardedHost || (c.req.header("host") ?? "").trim();
     const protocol = c.var.protocol === "https" ? "https" : "http";
     const basePath = c.req.query("base_path") ?? "";
-    const safePrefix =
-      basePath && basePath !== "/" && basePath.startsWith("/") && !basePath.startsWith("//")
-        ? basePath.replace(/\/+$/, "")
-        : "";
+    const safePrefix = /^\/(?!\/).+/.test(basePath) ? basePath.replace(/\/+$/, "") : "";
     try {
       const login = await startHubSignIn({
         origin: `${protocol}://${host}`,

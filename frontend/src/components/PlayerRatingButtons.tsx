@@ -11,6 +11,7 @@ const VARIANTS = {
     className: "btn btn-ghost btn-icon fullscreen-player__favorite fullscreen-player__chrome",
     icon: undefined,
   },
+  panel: { className: "btn btn-ghost btn-icon btn-xs", icon: "artist-icon-sm" },
   sheet: { className: "now-playing__icon-button", icon: undefined },
 };
 

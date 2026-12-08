@@ -34,8 +34,18 @@ const releaseData = v.object({
 const BUSY_STATES = new Set(["checkingUP", "checkingDL", "checkingResumeData", "moving", "metaDL"]);
 const FAILED_STATES = new Set(["error", "missingFiles"]);
 const STOPPED_STATES = new Set(["stoppedUP", "pausedUP"]);
+const METADATA_STOPPED_STATES = new Set(["stoppedDL", "pausedDL"]);
+const downloading = (torrent: { progress: number; state: string }) =>
+  torrent.progress < 1 || BUSY_STATES.has(torrent.state);
 const IMPORTED_TAG = "aurral-imported";
 const REJECTED_TAG = "aurral-rejected";
+const STALL_SECONDS = 60 * 60;
+
+// `time_active` doesn't count time in qBittorrent's queue, so a queued torrent waits for a slot.
+const stalled = (torrent: { progress: number; time_active: number; last_activity: number }) =>
+  torrent.progress < 1 &&
+  torrent.time_active >= STALL_SECONDS &&
+  Date.now() / 1000 - torrent.last_activity >= STALL_SECONDS;
 
 const failure = (error: unknown) => asAppError(error)?.message || String(error);
 const tagList = (tags: string) =>
@@ -211,6 +221,31 @@ async function linkAudioFiles(
   }
 }
 
+async function linkCompletedTorrentFiles(
+  id: string,
+  torrent: Awaited<ReturnType<typeof taggedTorrent>>,
+  directory: string,
+) {
+  const linked = new Set<string>();
+  let linkedAny = false;
+  let tagged = false;
+  for (;;) {
+    const kept = readKeptFiles(id);
+    const pending = kept ? kept.filter((file) => !linked.has(file)) : null;
+    const toLink = pending ? pending.filter(isAudioFile) : null;
+    if (!toLink || toLink.length > 0 || !linkedAny) {
+      await linkAudioFiles(torrent, directory, toLink);
+      linkedAny = true;
+    }
+    for (const file of pending ?? []) linked.add(file);
+    if (!tagged) {
+      await qbittorrentClient.addTag(torrent.hash, IMPORTED_TAG);
+      tagged = true;
+    }
+    if (!kept || dropKeptFilesIfUnchanged(id, linked)) return;
+  }
+}
+
 export const qbittorrentSource = {
   id: "qbittorrent",
   staging: "qbittorrent",
@@ -268,29 +303,28 @@ export const qbittorrentSource = {
       },
     },
   },
+  async inFlight(ids) {
+    const listed = new Set(
+      (await qbittorrentClient.torrents())
+        .filter(
+          (torrent) =>
+            !FAILED_STATES.has(torrent.state) &&
+            !METADATA_STOPPED_STATES.has(torrent.state) &&
+            !stalled(torrent) &&
+            downloading(torrent),
+        )
+        .flatMap((torrent) => tagList(torrent.tags)),
+    );
+    return new Set(ids.filter((id) => listed.has(id)));
+  },
   async status({ id, directory }) {
     const torrent = await taggedTorrent(id);
     if (FAILED_STATES.has(torrent.state))
       throw new DownloadSourceError(`qBittorrent stopped the torrent: ${torrent.state}`);
-    if (torrent.progress < 1 || BUSY_STATES.has(torrent.state)) return { done: false };
-    const linked = new Set<string>();
-    let linkedAny = false;
-    let tagged = false;
-    for (;;) {
-      const kept = readKeptFiles(id);
-      const pending = kept ? kept.filter((file) => !linked.has(file)) : null;
-      const toLink = pending ? pending.filter(isAudioFile) : null;
-      if (!toLink || toLink.length > 0 || !linkedAny) {
-        await linkAudioFiles(torrent, directory, toLink);
-        linkedAny = true;
-      }
-      for (const file of pending ?? []) linked.add(file);
-      if (!tagged) {
-        await qbittorrentClient.addTag(torrent.hash, IMPORTED_TAG);
-        tagged = true;
-      }
-      if (!kept || dropKeptFilesIfUnchanged(id, linked)) return { done: true };
-    }
+    if (stalled(torrent)) throw new DownloadSourceError("qBittorrent received no data for an hour");
+    if (downloading(torrent)) return { done: false };
+    await linkCompletedTorrentFiles(id, torrent, directory);
+    return { done: true };
   },
   // A finished download Aurral didn't import keeps seeding until qBittorrent's
   // seeding limit stops it, like an imported one: private trackers count a
