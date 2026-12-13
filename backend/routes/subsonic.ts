@@ -832,13 +832,15 @@ const SUBSONIC_HANDLERS: Partial<Record<string, SubsonicHandler>> = {
     const starred = getStarred(user);
     return ok({ starred2: { ...starred, artist: starred.artist.map(withImage) } });
   },
-  setrating: ({ params, user, ok, fail }) => {
+  setrating: async ({ params, user, ok, fail }) => {
     const id = getParameter(params, "id");
     const rating = getParameter(params, "rating");
     if (!id) return fail(10, "Required parameter is missing: id");
     if (!rating) return fail(10, "Required parameter is missing: rating");
     if (!/^[0-5]$/.test(rating)) return fail(0, "rating must be a whole number from 0 to 5");
-    return setRating(user, id, Number(rating)) ? ok() : fail(70, "Requested data was not found");
+    return (await setRating(user, id, Number(rating)))
+      ? ok()
+      : fail(70, "Requested data was not found");
   },
   star: async ({ params, user, ok, fail }) => {
     const targets = getParameters(params, ["id", "albumId", "artistId"]);

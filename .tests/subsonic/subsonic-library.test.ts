@@ -1018,6 +1018,49 @@ test("keeping a flow track moves its file into the Library, even under another p
   assert.ok(syncedIds.includes(flow.id) && syncedIds.includes(otherFlow.id));
 });
 
+test("rating a flow song outside the Library keeps the rating, and a like keeps the song", async () => {
+  const { downloadTracker } =
+    await import("../../backend/services/downloadJobs/downloadTracker.ts");
+  const { downloadWorker } = await import("../../backend/services/downloadJobs/downloadWorker.ts");
+  const { flowPlaylistConfig } =
+    await import("../../backend/services/playlists/flowPlaylistConfig.ts");
+  const { playlistManager } = await import("../../backend/services/playlists/playlistManager.ts");
+  const { AURRAL_FLOWS_DIR } = await import("../../backend/services/downloadPaths.ts");
+  const user = createTestUser("subsonic-flow-rate", "admin");
+  const flow = flowPlaylistConfig.createFlow({ name: "Rate Flow", size: 1, ownerUserId: user.id });
+  const root = downloadWorker.downloadRoot;
+  const flowPath = path.join(
+    root,
+    AURRAL_FLOWS_DIR,
+    flow.id,
+    "Rate Artist",
+    "Rate Album",
+    "R.flac",
+  );
+  await mkdir(path.dirname(flowPath), { recursive: true });
+  await writeFile(flowPath, "audio");
+  const jobId = requireFixture(
+    downloadTracker.addJob(
+      { artistName: "Rate Artist", albumName: "Rate Album", trackName: "Rate" },
+      flow.id,
+    ),
+  );
+  downloadTracker.setDone(jobId, flowPath, "Rate Album");
+  vi.spyOn(playlistManager, "requestPlaylistSync").mockImplementation(() => {});
+  vi.spyOn(playlistManager, "scheduleScanLibrary").mockImplementation(() => 0);
+  const id = idFor("flow-song", `${flow.id}:${jobId}`);
+
+  assert.equal(await subsonic.setRating(user, id, 1), true);
+  assert.equal(subsonic.getRating(user, id), 1);
+  assert.equal(existsSync(flowPath), true);
+
+  assert.equal(await subsonic.setRating(user, id, 5), true);
+  assert.equal(subsonic.getRating(user, id), 5);
+  assert.equal(existsSync(path.join(root, "Rate Artist", "Rate Album", "R.flac")), true);
+
+  assert.equal(await subsonic.setRating(user, idFor("flow-song", `${flow.id}:missing`), 5), false);
+});
+
 test("keeping a favorited playlist song carries over its album track count and titles", async (t: import("vite-plus/test").TestContext) => {
   const { downloadTracker } =
     await import("../../backend/services/downloadJobs/downloadTracker.ts");
@@ -1995,12 +2038,12 @@ test("stars, ratings, and radio stay on the recording whichever copy a client na
       assert.ok(subsonic.unstarMany(user, [unstarred]));
       assert.deepEqual(starRows(), []);
     }
-    assert.equal(subsonic.setRating(user, scopedId, 4), true);
+    assert.equal(await subsonic.setRating(user, scopedId, 4), true);
     assert.deepEqual(
       copies().map((song) => song?.userRating),
       [4, 4],
     );
-    assert.equal(subsonic.setRating(user, plainId, 0), true);
+    assert.equal(await subsonic.setRating(user, plainId, 0), true);
     assert.deepEqual(
       copies().map((song) => song?.userRating),
       [undefined, undefined],
