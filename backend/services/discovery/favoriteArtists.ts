@@ -2,6 +2,7 @@ import { db } from "../../config/db-sqlite.ts";
 import type { LibraryArtistsRow, LibraryTracksRow } from "../../db/rows.ts";
 import { withoutFeaturedArtists } from "../trackMatching/titleText.ts";
 import { resolveTrackPerformer } from "../../../lib/artistCredit.ts";
+import { LIKED_RATING } from "../trackRatings.ts";
 
 const favoriteCreditsStmt = db.prepare<
   [{ userId: number }],
@@ -11,19 +12,25 @@ const favoriteCreditsStmt = db.prepare<
     artist_name: LibraryTracksRow["artist_name"];
   }
 >(`
+  WITH star AS (
+    SELECT entity_kind, entity_key FROM subsonic_stars WHERE user_id = @userId
+    UNION
+    SELECT entity_kind, entity_key FROM subsonic_ratings
+    WHERE user_id = @userId AND rating >= ${LIKED_RATING}
+  )
   SELECT artist.name, artist.mbid, NULL AS artist_name
-  FROM subsonic_stars AS star
+  FROM star
   JOIN library_artists AS artist ON artist.identity_key = star.entity_key
-  WHERE star.user_id = @userId AND star.entity_kind = 'artist'
+  WHERE star.entity_kind = 'artist'
   UNION ALL
   SELECT artist.name, artist.mbid, NULL
-  FROM subsonic_stars AS star
+  FROM star
   JOIN library_albums AS album ON album.identity_key = star.entity_key
   JOIN library_artists AS artist ON artist.id = album.artist_id
-  WHERE star.user_id = @userId AND star.entity_kind = 'album'
+  WHERE star.entity_kind = 'album'
   UNION ALL
   SELECT artist.name, artist.mbid, track.artist_name
-  FROM subsonic_stars AS star
+  FROM star
   JOIN library_tracks AS track ON track.identity_key = star.entity_key
   LEFT JOIN library_artists AS artist ON artist.id = (
     SELECT album.artist_id
@@ -33,7 +40,7 @@ const favoriteCreditsStmt = db.prepare<
     ORDER BY album.id
     LIMIT 1
   )
-  WHERE star.user_id = @userId AND star.entity_kind = 'song'
+  WHERE star.entity_kind = 'song'
 `);
 
 // A starred song on a compilation counts for its performer, not "Various Artists".
