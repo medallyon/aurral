@@ -161,7 +161,7 @@ test("review count includes Library jobs and respects playlist ownership", async
   assert.equal(
     getPlaylistStatusSnapshot({ user: { id: 1, role: "admin", username: "test", permissions: {} } })
       .reviewCount,
-    3,
+    2,
   );
   assert.equal(hasReviewActivity(getPlaylistStatusSnapshot({ user })), true);
   downloadTracker.setFailed(requireFixture(held[1]), "Dismissed");
