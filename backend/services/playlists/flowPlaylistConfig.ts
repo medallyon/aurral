@@ -854,6 +854,15 @@ const canUserAccessOwnerScopedEntity = (user: AccessUser, ownerUserId: number | 
   return Number(user.id) === Number(ownerUserId);
 };
 
+// Lists show only what the user owns or was given. Admins may still open anything, and
+// also see unowned entities, which nobody else can reach.
+const isListedForUser = (user: AccessUser, entity: SharedEntity) => {
+  if (!user) return false;
+  const userId = Number(user.id);
+  if (entity.ownerUserId == null) return user.role === "admin";
+  return entity.ownerUserId === userId || !!entity.memberUserIds?.includes(userId);
+};
+
 const addedBy = (playlist: StaticPlaylist, actorUserId: number | null | undefined) =>
   actorUserId != null && actorUserId !== playlist.ownerUserId ? actorUserId : null;
 
@@ -998,6 +1007,10 @@ export const flowPlaylistConfig = {
 
   getFlowsForUser(user: AccessUser) {
     return this.getFlows().filter((flow) => this.canUserAccessFlow(user, flow));
+  },
+
+  getFlowsListedForUser(user: AccessUser) {
+    return this.getFlows().filter((flow) => isListedForUser(user, flow));
   },
 
   getFlowsOwnedByUser(userId: number | null) {
@@ -1228,6 +1241,10 @@ export const flowPlaylistConfig = {
     return this.getStaticPlaylists().filter((playlist) =>
       this.canUserAccessStaticPlaylist(user, playlist),
     );
+  },
+
+  getStaticPlaylistsListedForUser(user: AccessUser) {
+    return this.getStaticPlaylists().filter((playlist) => isListedForUser(user, playlist));
   },
 
   getStaticPlaylistsOwnedByUser(userId: number | null) {

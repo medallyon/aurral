@@ -296,7 +296,7 @@ const entityGenres = (entity: GenreEntity) => {
 
 const visibleFlows = (user: SubsonicUser) =>
   user && hasPermission(user, "accessPlaylists")
-    ? flowPlaylistConfig.getFlowsForUser(user).filter((flow) => flow.enabled)
+    ? flowPlaylistConfig.getFlowsListedForUser(user).filter((flow) => flow.enabled)
     : [];
 
 const protocolArtist = (artist: LibraryArtist | null | undefined, fallback = "Unknown Artist") => ({
@@ -2449,36 +2449,38 @@ export function getSubsonicPlaylists(user: SubsonicUser) {
     if (flow.description) playlist.comment = flow.description;
     return playlist;
   });
-  const staticPlaylists = flowPlaylistConfig.getStaticPlaylistsForUser(user).map((playlist) => {
-    const jobs = visiblePlaylistJobs(playlist, { includePending: true });
-    const artworkChangedAt = latestArtworkChange(
-      getCustomArtworkMap(
-        "playlist-track",
-        jobs.map((job) => job.id),
-      ),
-    );
-    const value: SubsonicPlaylist = {
-      id: idFor("shared", playlist.id),
-      name: playlist.name,
-      owner: userOps.getUserById(playlist.ownerUserId)?.username || "",
-      ...(playlist.memberUserIds && { allowedUser: allowedUsers(playlist) }),
-      coverArt: playlistCoverArt("shared", playlist.id, coverRevisions.get(playlist.id)),
-      songCount: jobs.length,
-      duration: jobs.reduce((total, job) => total + seconds(job.durationMs), 0),
-      public: false,
-      created: new Date(playlist.createdAt || Date.now()).toISOString(),
-      changed: new Date(
-        Math.max(
-          playlist.updatedAt,
-          artworkChangedAt,
-          artworkRevision,
-          coverRevisions.get(playlist.id) || 0,
+  const staticPlaylists = flowPlaylistConfig
+    .getStaticPlaylistsListedForUser(user)
+    .map((playlist) => {
+      const jobs = visiblePlaylistJobs(playlist, { includePending: true });
+      const artworkChangedAt = latestArtworkChange(
+        getCustomArtworkMap(
+          "playlist-track",
+          jobs.map((job) => job.id),
         ),
-      ).toISOString(),
-    };
-    if (playlist.description) value.comment = playlist.description;
-    return value;
-  });
+      );
+      const value: SubsonicPlaylist = {
+        id: idFor("shared", playlist.id),
+        name: playlist.name,
+        owner: userOps.getUserById(playlist.ownerUserId)?.username || "",
+        ...(playlist.memberUserIds && { allowedUser: allowedUsers(playlist) }),
+        coverArt: playlistCoverArt("shared", playlist.id, coverRevisions.get(playlist.id)),
+        songCount: jobs.length,
+        duration: jobs.reduce((total, job) => total + seconds(job.durationMs), 0),
+        public: false,
+        created: new Date(playlist.createdAt || Date.now()).toISOString(),
+        changed: new Date(
+          Math.max(
+            playlist.updatedAt,
+            artworkChangedAt,
+            artworkRevision,
+            coverRevisions.get(playlist.id) || 0,
+          ),
+        ).toISOString(),
+      };
+      if (playlist.description) value.comment = playlist.description;
+      return value;
+    });
   return [...flows, ...staticPlaylists];
 }
 
@@ -2574,7 +2576,7 @@ const libraryTrackByKey = db.prepare<[string], Pick<LibraryTracksRow, "id">>(
 
 function playlistSongIdsFor(user: SubsonicUser) {
   const listedIn = new Map<string, string>();
-  for (const playlist of flowPlaylistConfig.getStaticPlaylistsForUser(user)) {
+  for (const playlist of flowPlaylistConfig.getStaticPlaylistsListedForUser(user)) {
     for (const track of playlist.tracks) {
       if (track.canonicalJobId && !listedIn.has(track.canonicalJobId)) {
         listedIn.set(track.canonicalJobId, playlist.id);

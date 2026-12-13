@@ -390,7 +390,7 @@ function searchPlaylists(
   if (!query || !hasPermission(user, "accessPlaylists")) return [];
   const minimum = query.key.length < 3 ? MATCH.prefix : MATCH.words;
   const hits: { quality: MatchQuality; item: PlaylistSearchResult }[] = [];
-  for (const flow of flowPlaylistConfig.getFlowsForUser(user)) {
+  for (const flow of flowPlaylistConfig.getFlowsListedForUser(user)) {
     const quality = matchQuality(query, flow.name);
     if (quality < minimum) continue;
     hits.push({
@@ -408,7 +408,7 @@ function searchPlaylists(
       },
     });
   }
-  for (const playlist of flowPlaylistConfig.getStaticPlaylistsForUser(user)) {
+  for (const playlist of flowPlaylistConfig.getStaticPlaylistsListedForUser(user)) {
     const quality = matchQuality(query, playlist.name);
     const nameMatches = quality >= minimum;
     const trackMatch =
