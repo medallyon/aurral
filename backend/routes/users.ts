@@ -434,8 +434,8 @@ export default new Hono<AppEnv>()
       const { user } = c.var;
       const visible = new Set(
         [
-          ...flowPlaylistConfig.getFlowsForUser(user),
-          ...flowPlaylistConfig.getStaticPlaylistsForUser(user),
+          ...flowPlaylistConfig.getFlowsListedForUser(user),
+          ...flowPlaylistConfig.getStaticPlaylistsListedForUser(user),
         ].map(({ id }) => id),
       );
       const ids = [...new Set(c.req.valid("json").ids)].filter((id) => visible.has(id));

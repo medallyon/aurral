@@ -1768,13 +1768,18 @@ test("playlist detail and list report its owner's saved description", async () =
   const detail = responseJson(await request("getPlaylist", { id: created.id })).playlist;
   assert.equal(detail.owner, "playlist-owner");
   assert.equal(detail.comment, "Saved description");
-  const listed = responseJson(await request("getPlaylists")).playlists.playlist.find(
+  const listed = responseJson(await request("getPlaylists", credentials)).playlists.playlist.find(
     (playlist) => playlist.id === created.id,
   );
   assert.ok(listed != null);
   assert.equal(listed.owner, "playlist-owner");
-  assert.ok(listed != null);
   assert.equal(listed.comment, "Saved description");
+  assert.equal(
+    responseJson(await request("getPlaylists")).playlists.playlist.some(
+      (playlist) => playlist.id === created.id,
+    ),
+    false,
+  );
   assert.equal(
     responseJson(await request("deletePlaylist", { ...credentials, id: created.id })).status,
     "ok",

@@ -88,7 +88,7 @@ export function getPlaylistsContainingTrack(
   if (core.split("\u0001").some((part) => !part)) return [];
   refreshMembershipCache();
   const playlists = user
-    ? flowPlaylistConfig.getStaticPlaylistsForUser(user)
+    ? flowPlaylistConfig.getStaticPlaylistsListedForUser(user)
     : flowPlaylistConfig.getStaticPlaylists();
   return playlists.flatMap((playlist) => {
     const summary = getMembershipSummary(playlist);
@@ -376,9 +376,11 @@ export function getPlaylistStatusSnapshot({ user = null }: { user?: RequestUser 
   const workerStatus: ReturnType<typeof downloadWorker.getStatus> & {
     operationWorker?: DownloadOwnerStatus["operationWorker"];
   } = downloadWorker.getStatus();
-  const flows = user ? flowPlaylistConfig.getFlowsForUser(user) : flowPlaylistConfig.getFlows();
+  const flows = user
+    ? flowPlaylistConfig.getFlowsListedForUser(user)
+    : flowPlaylistConfig.getFlows();
   const rawStaticPlaylists = user
-    ? flowPlaylistConfig.getStaticPlaylistsForUser(user)
+    ? flowPlaylistConfig.getStaticPlaylistsListedForUser(user)
     : flowPlaylistConfig.getStaticPlaylists();
   const flowIds = flows.map((flow) => flow.id);
   const staticPlaylistIds = rawStaticPlaylists.map((playlist) => playlist.id);
