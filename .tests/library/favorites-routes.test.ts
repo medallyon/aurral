@@ -332,4 +332,8 @@ test("native ratings like, dislike and clear a song rating and reject unknown ta
 
   assert.equal((await postLibrary("/ratings", { id: "song:missing", rating: 1 })).status, 400);
   assert.equal((await postLibrary("/ratings", { id: song, rating: 6 })).status, 400);
+  assert.equal(
+    (await postLibrary("/ratings", { id: "flow-song:none:none", rating: 1 })).status,
+    400,
+  );
 });

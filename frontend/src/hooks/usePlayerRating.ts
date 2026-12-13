@@ -12,12 +12,14 @@ import { getApiErrorText } from "../utils/api/errors.ts";
 const LIKED_RATING = 5;
 const DISLIKED_RATING = 1;
 const LIKED_FROM = 4;
+// Flow and shared playlist songs resolve to their library track on the server.
+const RATEABLE_ID = /^(song|flow-song|shared-song):/;
 
 export function usePlayerRating(target: { id: string; name: string } | null) {
   const toast = useToast();
   const { playNext } = useAudioQueue();
   const [pending, setPending] = useState(false);
-  const id = target?.id.startsWith("song:") ? target.id : null;
+  const id = target && RATEABLE_ID.test(target.id) ? target.id : null;
   const options = libraryRatingQueryOptions(id ?? "none");
   const { data } = useQuery({ ...options, enabled: id !== null });
   if (id === null || !target) return null;

@@ -6,7 +6,7 @@ import type { AppEnv } from "../../../middleware/requestUser.ts";
 import { validate } from "../../../middleware/validate.ts";
 import { getRating, setRating } from "../../../services/subsonicLibraryService.ts";
 
-const ratingTarget = v.pipe(v.string(), v.regex(/^(artist|album|song):.+/));
+const ratingTarget = v.pipe(v.string(), v.regex(/^(artist|album|song|flow-song|shared-song):.+/));
 
 const ratingInput = v.object({
   id: ratingTarget,
