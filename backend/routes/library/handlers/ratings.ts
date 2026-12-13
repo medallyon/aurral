@@ -32,9 +32,9 @@ export default new Hono<AppEnv>()
     requireUserAccount,
     noCache,
     validate("json", ratingInput),
-    (c) => {
+    async (c) => {
       const { id, rating } = c.req.valid("json");
-      if (!setRating(c.var.user, id, rating))
+      if (!(await setRating(c.var.user, id, rating)))
         return c.json({ error: "Invalid rating target" }, 400);
       return c.json({ id, rating }, 200);
     },

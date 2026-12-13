@@ -72,6 +72,7 @@ import type {
 } from "../db/rows.ts";
 import { libraryNameKey, subsonicId as idFor } from "./libraryMediaStore.ts";
 import { buildRadio, type RadioSeed } from "./radio.ts";
+import { LIKED_RATING } from "./trackRatings.ts";
 import { withLock } from "./jobs/queue.ts";
 import { discSubtitle, discTitles } from "../../lib/discTitles.ts";
 import { withPlaylistMutationLock } from "./downloadJobs/downloadLocks.ts";
@@ -1680,6 +1681,14 @@ const copyPlaylistSongStarsStmt = db.prepare<[string, string, string]>(
 const deletePlaylistSongStarsStmt = db.prepare<[string, string]>(
   "DELETE FROM subsonic_stars WHERE entity_kind = ? AND entity_key = ?",
 );
+const copyPlaylistSongRatingsStmt = db.prepare<[string, string, string]>(
+  `INSERT OR IGNORE INTO subsonic_ratings (user_id, entity_kind, entity_key, rating, updated_at)
+   SELECT user_id, 'song', ?, rating, updated_at FROM subsonic_ratings
+   WHERE entity_kind = ? AND entity_key = ?`,
+);
+const deletePlaylistSongRatingsStmt = db.prepare<[string, string]>(
+  "DELETE FROM subsonic_ratings WHERE entity_kind = ? AND entity_key = ?",
+);
 
 export function keepPlaylistStarsInLibrary(playlistId: string) {
   const kind = playlistSongKind(playlistId);
@@ -1696,6 +1705,8 @@ export function keepPlaylistStarsInLibrary(playlistId: string) {
       for (const key of [playlistSongKey(kind, playlistId, job), `${playlistId}:${job.id}`]) {
         copyPlaylistSongStarsStmt.run(identityKey, kind, key);
         deletePlaylistSongStarsStmt.run(kind, key);
+        copyPlaylistSongRatingsStmt.run(identityKey, kind, key);
+        deletePlaylistSongRatingsStmt.run(kind, key);
       }
     });
   })();
@@ -2067,27 +2078,63 @@ const userRatingStmt = db.prepare<[number, string, string], { rating: number }>(
   "SELECT rating FROM subsonic_ratings WHERE user_id = ? AND entity_kind = ? AND entity_key = ?",
 );
 
+const isPlaylistSongKind = (kind: string) => kind === "flow-song" || kind === "shared-song";
+
 export function getRating(user: SubsonicUser, value: string) {
   const target = starTarget(value);
   if (!target || !user?.id) return 0;
   const [row] = libraryStarRows(user, [{ entity_kind: target.kind, entity_key: target.key }]);
   if (!row) return 0;
-  return userRatingStmt.get(user.id, row.entity_kind, row.entity_key)?.rating ?? 0;
+  // A playlist song rated before it reached the Library keeps its rating under the playlist id.
+  return (
+    userRatingStmt.get(user.id, row.entity_kind, row.entity_key)?.rating ??
+    userRatingStmt.get(user.id, target.kind, target.key)?.rating ??
+    0
+  );
 }
 
-export function setRating(user: SubsonicUser, value: string, rating: number) {
+const writeRating = (userId: number, kind: string, key: string, rating: number) =>
+  db.transaction(() => {
+    const changes = rating
+      ? upsertRatingStmt.run(userId, kind, key, rating, Date.now()).changes
+      : deleteRatingStmt.run(userId, kind, key).changes;
+    if (changes) touchStars(userId);
+  })();
+
+// A playlist song outside the Library keeps its rating under its playlist id until
+// keepPlaylistStarsInLibrary moves it. A like also keeps the song, as a star does.
+async function ratePlaylistSong(user: SubsonicUser, value: string, rating: number) {
+  const target = starTarget(value);
+  const song = resolvePlaylistSong(user, value);
+  if (!target || !song || !user?.id) return false;
+  if (rating < LIKED_RATING) {
+    writeRating(user.id, target.kind, target.key, rating);
+    return true;
+  }
+  const linked = await linkTracksToLibrary([song.track], { startedByPlaylist: null });
+  if (linked.tracks.some((track) => !track.canonicalJobId && !track.libraryTrackId)) {
+    await discardLibraryJobs(linked.createdJobIds);
+    return false;
+  }
+  try {
+    linked.commit(() => writeRating(user.id, target.kind, target.key, rating));
+  } catch (error) {
+    await discardLibraryJobs(linked.createdJobIds);
+    throw error;
+  }
+  return true;
+}
+
+export async function setRating(user: SubsonicUser, value: string, rating: number) {
   const target = starTarget(value);
   if (!target || !user?.id) return false;
   const [row] = libraryStarRows(user, [{ entity_kind: target.kind, entity_key: target.key }]);
-  if (!row || !["artist", "album", "song"].includes(row.entity_kind)) return false;
+  if (!row) return false;
+  if (isPlaylistSongKind(row.entity_kind)) return ratePlaylistSong(user, value, rating);
   const id = idFor(row.entity_kind, row.entity_key);
   if (!getLibraryFavoriteTargetKeys([id]).has(id)) return false;
-  db.transaction(() => {
-    const changes = rating
-      ? upsertRatingStmt.run(user.id, row.entity_kind, row.entity_key, rating, Date.now()).changes
-      : deleteRatingStmt.run(user.id, row.entity_kind, row.entity_key).changes;
-    if (changes) touchStars(user.id);
-  })();
+  writeRating(user.id, row.entity_kind, row.entity_key, rating);
+  if (isPlaylistSongKind(target.kind)) deleteRatingStmt.run(user.id, target.kind, target.key);
   return true;
 }
 
