@@ -1,13 +1,25 @@
+import { pauseYoutube } from "../apiClients/youtubeLimit.ts";
 import { runLinkLibraryFile } from "./linkLibraryFile.ts";
-import { importDiskFileToJob } from "./importDiskFile.ts";
+import { importDiskFileToJob, importUploadedFileToJob } from "./importDiskFile.ts";
 import { asAppError } from "../../../lib/errors.ts";
-import { cancelTrackDownload, cancelTrackDownloads, retryTrackDownload } from "../albumJobs.ts";
+import {
+  cancelTrackDownload,
+  cancelTrackDownloads,
+  retryTrackDownload,
+  retryTrackDownloads,
+} from "../albumJobs.ts";
 import { syncStaticPlaylistImportHere } from "../importLists/importListSync.ts";
 import { queueQualityUpgrade } from "../qualityProfileService.ts";
 import { approveBlockedJob, denyBlockedJob } from "./blockedJobReview.ts";
 import { downloadTracker } from "./downloadTracker.ts";
 import { followChangedLibraryFiles } from "./fileReuse.ts";
 import { DownloadWorker, downloadWorker, startWorkerIfPending } from "./downloadWorker.ts";
+import {
+  prepareFastYtdlpTrackHere,
+  resolvePreviewHere,
+  resolvePreviewUrlHere,
+  type FastYtdlpPrepareTrack,
+} from "../ytdlpPrepare.ts";
 
 type Worker = DownloadWorker;
 
@@ -53,17 +65,28 @@ export const downloadOwnerCommands = {
   enqueueManualMissingSelection: (
     ...args: Parameters<typeof downloadTracker.enqueueManualSelection>
   ) => downloadTracker.enqueueManualSelection(...args),
+  enqueueManualReviewSelection: (
+    ...args: Parameters<typeof downloadTracker.enqueueManualReviewSelection>
+  ) => downloadTracker.enqueueManualReviewSelection(...args),
   enqueueManualReplacementSelection: (
     ...args: Parameters<typeof downloadTracker.enqueueManualReplacementSelection>
   ) => downloadTracker.enqueueManualReplacementSelection(...args),
   followChangedLibraryFiles,
+  resolvePreview: resolvePreviewHere,
+  resolvePreviewUrl: resolvePreviewUrlHere,
+  pauseYoutube,
+  prepareFastYtdlpTrack: (track: FastYtdlpPrepareTrack) => prepareFastYtdlpTrackHere(track),
   approveBlockedJob,
   denyBlockedJob,
   cancelTrackDownload,
   cancelTrackDownloads,
   retryTrackDownload,
+  retryTrackDownloads,
   linkLibraryFileToJob: runLinkLibraryFile,
+  hasActiveLocalReplacement: (finalPath: string) =>
+    downloadTracker.hasActiveLocalReplacement({ finalPath }),
   importDiskFileToJob,
+  importUploadedFileToJob,
   async syncStaticPlaylistImport(options: Parameters<typeof syncStaticPlaylistImportHere>[0]) {
     try {
       return { ok: true as const, result: await syncStaticPlaylistImportHere(options) };

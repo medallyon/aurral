@@ -19,8 +19,7 @@ import type {
 import {
   MAX_SOURCE_IMAGE_BYTES,
   fetchOptimizedImage,
-  inspectImageBuffer,
-  optimizeImageBuffer,
+  inspectAndOptimizeImageBuffer,
   resizeImageFile,
 } from "./imageProxyService.ts";
 import { getArtistImage } from "./imageService.ts";
@@ -67,7 +66,8 @@ const STORED_CONTENT_TYPES = Object.fromEntries(
 );
 const missingArtwork = createCache(MISSING_TTL_SECONDS, 10_000);
 const lookups = new Map<string, Promise<StoredArtwork | null>>();
-const localArtworkQueue = new PQueue({ concurrency: 2 });
+export const LOCAL_ARTWORK_CONCURRENCY = 6;
+const localArtworkQueue = new PQueue({ concurrency: LOCAL_ARTWORK_CONCURRENCY });
 const friendArtworkQueue = new PQueue({ concurrency: 12 });
 
 const albumVersionsStmt = db.prepare<
@@ -130,6 +130,17 @@ const changedAlbumsStmt = db.prepare<
   WHERE media.source = 'aurral' AND media.path = wanted.value
     AND media.available = 1 AND media.album_id IS NOT NULL`,
 );
+const changedLocalAlbumsStmt = db.prepare<
+  [string],
+  { album_id: NonNullable<LibraryMediaFilesRow["album_id"]> }
+>(
+  `SELECT DISTINCT media.album_id
+  FROM json_each(?) AS wanted
+  CROSS JOIN library_media_files AS media
+  WHERE media.source IN ('aurral', 'readonly', 'flow') AND media.path = wanted.value
+    AND media.available = 1 AND media.album_id IS NOT NULL`,
+);
+export const CHANGED_ALBUM_PATH_BATCH_SIZE = 500;
 const albumsByPathStmt = db.prepare<
   [string],
   Pick<LibraryMediaFilesRow, "path"> & { album_id: NonNullable<LibraryMediaFilesRow["album_id"]> }
@@ -159,11 +170,17 @@ const latestScanStmt = db.prepare<[], { completedAt: number | null }>(
   "SELECT MAX(completed_at) AS completedAt FROM library_scan_runs",
 );
 
+// Change this when stored album covers should be made again from their source.
+const COVER_RENDER = 2;
+
 const versionOf = (...parts: unknown[]) =>
   crypto.createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 12);
 
-const libraryIds = (ids: readonly (string | number)[]) =>
-  JSON.stringify([...new Set(ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))]);
+const normalizeLibraryIds = (ids: readonly (string | number)[]) => [
+  ...new Set(ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)),
+];
+
+const libraryIds = (ids: readonly (string | number)[]) => JSON.stringify(normalizeLibraryIds(ids));
 
 const albumVersions = (json: string, revision: string) =>
   new Map(
@@ -172,6 +189,7 @@ const albumVersions = (json: string, revision: string) =>
       .map((row) => [
         String(row.id),
         versionOf(
+          COVER_RENDER,
           revision,
           row.files,
           row.bytes,
@@ -183,6 +201,52 @@ const albumVersions = (json: string, revision: string) =>
         ),
       ]),
   );
+
+const buildArtistVersionsMap = (
+  artists: ReturnType<typeof artistVersionsStmt.all>,
+  leadAlbums: Map<string, string>,
+  revision: string,
+) =>
+  new Map(
+    artists.map((row) => [
+      String(row.id),
+      versionOf(
+        revision,
+        row.mbid ?? "",
+        row.overridden_at ?? "",
+        row.lead_album_id ?? "",
+        leadAlbums.get(String(row.lead_album_id)) ?? "",
+      ),
+    ]),
+  );
+
+export function getLibraryArtworkVersionsBatch(
+  artistIds: readonly (string | number)[],
+  albumIds: readonly (string | number)[],
+) {
+  const uniqueArtistIds = normalizeLibraryIds(artistIds);
+  const uniqueAlbumIds = normalizeLibraryIds(albumIds);
+  if (!uniqueArtistIds.length && !uniqueAlbumIds.length) {
+    return { artists: new Map<string, string>(), albums: new Map<string, string>() };
+  }
+  const revision = revisionStmt.get()?.value ?? "";
+  const artistRows = uniqueArtistIds.length
+    ? artistVersionsStmt.all(JSON.stringify(uniqueArtistIds))
+    : [];
+  const combinedAlbumIds = new Set(uniqueAlbumIds);
+  for (const row of artistRows) {
+    if (row.lead_album_id != null) combinedAlbumIds.add(row.lead_album_id);
+  }
+  const albums = combinedAlbumIds.size
+    ? albumVersions(JSON.stringify([...combinedAlbumIds]), revision)
+    : new Map<string, string>();
+  return {
+    artists: artistRows.length
+      ? buildArtistVersionsMap(artistRows, albums, revision)
+      : new Map<string, string>(),
+    albums,
+  };
+}
 
 export function getLibraryArtworkVersions(
   kind: LibraryArtworkKind,
@@ -197,18 +261,7 @@ export function getLibraryArtworkVersions(
     JSON.stringify(artists.flatMap((row) => row.lead_album_id ?? [])),
     revision,
   );
-  return new Map(
-    artists.map((row) => [
-      String(row.id),
-      versionOf(
-        revision,
-        row.mbid ?? "",
-        row.overridden_at ?? "",
-        row.lead_album_id ?? "",
-        leadAlbums.get(String(row.lead_album_id)) ?? "",
-      ),
-    ]),
-  );
+  return buildArtistVersionsMap(artists, leadAlbums, revision);
 }
 
 export const buildLibraryArtworkUrl = (
@@ -218,22 +271,31 @@ export const buildLibraryArtworkUrl = (
 ) =>
   `/api/library/${kind}s/${encodeURIComponent(String(id))}/cover${version ? `?v=${version}` : ""}`;
 
+export function libraryAlbumCoverUrls(albumIds: number[]) {
+  const versions = getLibraryArtworkVersions("album", albumIds);
+  const customArtwork = getCustomArtworkMap("album", albumIds);
+  return new Map(
+    [...versions].map(([albumId, version]) => {
+      const custom = customArtwork.get(albumId);
+      return [
+        Number(albumId),
+        custom
+          ? buildCustomArtworkUrl("album", albumId, custom)
+          : buildLibraryArtworkUrl("album", albumId, version),
+      ];
+    }),
+  );
+}
+
 export function libraryAlbumCoverUrlsByPath(filePaths: readonly string[]) {
   const paths = [...new Set(filePaths)];
   if (!paths.length) return new Map<string, string>();
   const rows = albumsByPathStmt.all(JSON.stringify(paths));
-  const albumIds = [...new Set(rows.map((row) => row.album_id))];
-  const versions = getLibraryArtworkVersions("album", albumIds);
-  const customArtwork = getCustomArtworkMap("album", albumIds);
+  const covers = libraryAlbumCoverUrls([...new Set(rows.map((row) => row.album_id))]);
   return new Map(
-    rows.map(({ path: filePath, album_id: albumId }) => {
-      const custom = customArtwork.get(String(albumId));
-      return [
-        filePath,
-        custom
-          ? buildCustomArtworkUrl("album", albumId, custom)
-          : buildLibraryArtworkUrl("album", albumId, versions.get(String(albumId))),
-      ];
+    rows.flatMap(({ path: filePath, album_id: albumId }) => {
+      const cover = covers.get(albumId);
+      return cover ? [[filePath, cover] as const] : [];
     }),
   );
 }
@@ -241,8 +303,7 @@ export function libraryAlbumCoverUrlsByPath(filePaths: readonly string[]) {
 async function renderCover(buffer: Uint8Array | undefined, contentType: string) {
   if (!buffer?.length || buffer.length > MAX_SOURCE_IMAGE_BYTES) return null;
   try {
-    await inspectImageBuffer(buffer, contentType);
-    return await optimizeImageBuffer(buffer, contentType);
+    return await inspectAndOptimizeImageBuffer(buffer, contentType, "cover");
   } catch {
     return null;
   }
@@ -298,15 +359,28 @@ async function readEmbeddedCover(filePath: string) {
 }
 
 async function readLocalFileArtwork(filePaths: readonly string[]) {
+  const [first] = filePaths;
+  if (!first) return null;
   const checkedFolders = new Set<string>();
-  for (const filePath of filePaths) {
-    const embedded = await readEmbeddedCover(filePath);
-    if (embedded) return embedded;
-    const folder = path.dirname(filePath);
-    if (checkedFolders.has(folder)) continue;
-    checkedFolders.add(folder);
-    const sidecar = await readSidecarCover(folder);
-    if (sidecar) return sidecar;
+  const firstEmbedded = await readEmbeddedCover(first);
+  if (firstEmbedded) return firstEmbedded;
+  const firstFolder = path.dirname(first);
+  checkedFolders.add(firstFolder);
+  const firstSidecar = await readSidecarCover(firstFolder);
+  if (firstSidecar) return firstSidecar;
+
+  for (let start = 1; start < filePaths.length; start += LOCAL_ARTWORK_CONCURRENCY) {
+    const batch = filePaths.slice(start, start + LOCAL_ARTWORK_CONCURRENCY);
+    const embeddedBatch = await Promise.all(batch.map((filePath) => readEmbeddedCover(filePath)));
+    for (const [index, filePath] of batch.entries()) {
+      const embedded = embeddedBatch[index];
+      if (embedded) return embedded;
+      const folder = path.dirname(filePath);
+      if (checkedFolders.has(folder)) continue;
+      checkedFolders.add(folder);
+      const sidecar = await readSidecarCover(folder);
+      if (sidecar) return sidecar;
+    }
   }
   return null;
 }
@@ -317,7 +391,7 @@ async function readFriendArtwork(grantId: string, remoteAlbumId: number) {
   return renderCover(remote.buffer, remote.contentType);
 }
 
-async function readFileArtwork(albumId: number) {
+async function readFileArtwork(albumId: number, localOnly = false) {
   const localFiles: string[] = [];
   let friendRef: { grantId: string; remoteAlbumId: number } | null = null;
   for (const file of albumFilesStmt.all(albumId)) {
@@ -332,7 +406,7 @@ async function readFileArtwork(albumId: number) {
     const local = await localArtworkQueue.add(() => readLocalFileArtwork(localFiles));
     if (local) return local;
   }
-  if (friendRef) {
+  if (!localOnly && friendRef) {
     const { grantId, remoteAlbumId } = friendRef;
     return friendArtworkQueue.add(() => readFriendArtwork(grantId, remoteAlbumId));
   }
@@ -509,6 +583,14 @@ async function storeArtwork(
   return { filePath, contentType: artwork.contentType };
 }
 
+async function loadLocalAlbumArtwork(id: number, version: string): Promise<StoredArtwork | null> {
+  const folder = itemFolder("album", id);
+  const stored = await readStoredArtwork(folder, version);
+  if (stored) return stored;
+  const fileArtwork = await readFileArtwork(id, true);
+  return fileArtwork ? storeArtwork("album", id, version, fileArtwork) : null;
+}
+
 async function loadArtwork(
   kind: LibraryArtworkKind,
   id: number,
@@ -551,18 +633,11 @@ async function writeVerifiedThumbnail(
   }
 }
 
-async function loadThumbnail(
-  kind: LibraryArtworkKind,
-  id: number,
-  version: string,
+async function buildThumbnailFromBase(
+  folder: string,
+  base: StoredArtwork,
   width: number,
 ): Promise<StoredArtwork | null> {
-  const folder = itemFolder(kind, id);
-  const stored = await readStoredThumbnail(folder, version, width);
-  if (stored) return stored;
-  const base = await getLibraryArtwork(kind, String(id));
-  if (!base) return null;
-  if (width >= LIBRARY_COVER_WIDTH && base.contentType === "image/webp") return base;
   const baseVersion = path.basename(base.filePath, path.extname(base.filePath));
   const existing = await readStoredThumbnail(folder, baseVersion, width);
   if (existing) return existing;
@@ -573,6 +648,22 @@ async function loadThumbnail(
   const current = await fs.stat(base.filePath).catch(() => null);
   if (!sameFile(before, current)) return current?.isFile() ? base : null;
   return writeVerifiedThumbnail(base, before, thumbnailPath(folder, baseVersion, width), resized);
+}
+
+async function loadThumbnail(
+  kind: LibraryArtworkKind,
+  id: number,
+  version: string,
+  width: number,
+  localOnly = false,
+): Promise<StoredArtwork | null> {
+  const folder = itemFolder(kind, id);
+  const stored = await readStoredThumbnail(folder, version, width);
+  if (stored) return stored;
+  const base = await getLibraryArtwork(kind, String(id), 0, { localOnly });
+  if (!base) return null;
+  if (width >= LIBRARY_COVER_WIDTH && base.contentType === "image/webp") return base;
+  return buildThumbnailFromBase(folder, base, width);
 }
 
 const albumFolders = (albumId: number) =>
@@ -607,8 +698,11 @@ async function isAurralCover(filePath: string) {
 }
 
 async function moveWithoutReplacing(from: string, to: string) {
+  const link = await fs.readlink(from).catch(() => null);
   try {
-    await fs.copyFile(from, to, constants.COPYFILE_EXCL);
+    // Copying a link would follow it, which fails when it is broken.
+    if (link) await fs.symlink(link, to);
+    else await fs.copyFile(from, to, constants.COPYFILE_EXCL);
   } catch (error) {
     if (asAppError(error)?.code === "EEXIST") return;
     throw error;
@@ -705,25 +799,76 @@ const syncFolderCovers = (albumId: number) =>
     await getLibraryArtwork("album", String(albumId));
   });
 
-export async function resolveChangedAlbumCovers(filePaths: Iterable<string>) {
-  for (const { album_id } of changedAlbumsStmt.all(JSON.stringify([...filePaths]))) {
-    if (getCustomArtwork("album", album_id)) await syncAlbumFolderCovers(album_id);
-    else await getLibraryArtwork("album", String(album_id)).catch(() => null);
+export function findChangedAlbumIds(
+  filePaths: Iterable<string>,
+  options?: { localOnly?: boolean },
+) {
+  const changedAlbums = options?.localOnly === true ? changedLocalAlbumsStmt : changedAlbumsStmt;
+  const albumIds = new Set<number>();
+  let batch: string[] = [];
+  const flush = () => {
+    if (batch.length === 0) return;
+    for (const { album_id } of changedAlbums.all(JSON.stringify(batch))) albumIds.add(album_id);
+    batch = [];
+  };
+  for (const filePath of filePaths) {
+    batch.push(filePath);
+    if (batch.length >= CHANGED_ALBUM_PATH_BATCH_SIZE) flush();
+  }
+  flush();
+  return albumIds;
+}
+
+export async function resolveAlbumCover(albumId: number, options?: { localOnly?: boolean }) {
+  if (getCustomArtwork("album", albumId)) await syncAlbumFolderCovers(albumId);
+  else {
+    await getLibraryArtwork("album", String(albumId), 0, {
+      localOnly: options?.localOnly === true,
+    }).catch(() => null);
   }
 }
 
-export function getLibraryArtwork(kind: LibraryArtworkKind, id: string, requestedWidth = 0) {
+export async function resolveChangedAlbumCovers(
+  filePaths: Iterable<string>,
+  options?: { localOnly?: boolean },
+) {
+  const albumIds = [...findChangedAlbumIds(filePaths, options)];
+  let cursor = 0;
+  const workers = Math.min(LOCAL_ARTWORK_CONCURRENCY, albumIds.length);
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (cursor < albumIds.length) {
+        const albumId = albumIds[cursor];
+        cursor += 1;
+        if (albumId !== undefined) await resolveAlbumCover(albumId, options);
+      }
+    }),
+  );
+}
+
+export function getLibraryArtwork(
+  kind: LibraryArtworkKind,
+  id: string,
+  requestedWidth = 0,
+  options?: { localOnly?: boolean },
+) {
   if (!/^[1-9]\d*$/.test(id)) return Promise.resolve(null);
   const version = getLibraryArtworkVersions(kind, [id]).get(id);
   if (!version) return Promise.resolve(null);
+  const localOnly = options?.localOnly === true;
   const width = resizedImageWidth(requestedWidth);
-  const key = width ? `${kind}:${id}:${version}:w${width}` : `${kind}:${id}:${version}`;
+  const suffix = localOnly ? ":local" : "";
+  const key = width
+    ? `${kind}:${id}:${version}:w${width}${suffix}`
+    : `${kind}:${id}:${version}${suffix}`;
   let lookup = lookups.get(key);
   if (!lookup) {
+    const loadFull = () => {
+      if (!localOnly) return loadArtwork(kind, Number(id), version, key);
+      return kind === "album" ? loadLocalAlbumArtwork(Number(id), version) : Promise.resolve(null);
+    };
     lookup = (
-      width
-        ? loadThumbnail(kind, Number(id), version, width)
-        : loadArtwork(kind, Number(id), version, key)
+      width ? loadThumbnail(kind, Number(id), version, width, localOnly) : loadFull()
     ).finally(() => lookups.delete(key));
     lookups.set(key, lookup);
   }

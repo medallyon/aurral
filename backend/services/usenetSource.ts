@@ -2,9 +2,9 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import * as v from "valibot";
 import { asAppError } from "../../lib/errors.ts";
-import { trackSearchArtist } from "./downloadJobs/trackSearchQueries.ts";
 import {
   DownloadFailedError,
+  DownloadUnlistedError,
   DownloadSourceError,
   type AlbumQuery,
   type DownloadSource,
@@ -26,7 +26,10 @@ import { logger } from "./logger.ts";
 import { getPathMappings, resolveLocalPath } from "./pathMappings.ts";
 import { mergeSearchResults } from "./pipelineHelpers.ts";
 import { prowlarrClient } from "./prowlarrClient.ts";
-import { orderAdvertisedQualityCandidates } from "./qualityProfileModel.ts";
+import {
+  classifyAdvertisedQuality,
+  orderAdvertisedQualityCandidates,
+} from "./qualityProfileModel.ts";
 import { getQualityProfile } from "./qualityProfile.ts";
 import { releaseIdentity } from "./tidarrClient.ts";
 import { isUsenetClientKey, type NzbSourceId } from "./usenetClientCommon.ts";
@@ -229,12 +232,12 @@ function nzbSource(id: NzbSourceId) {
   return {
     id,
     staging: id,
+    manualInput: { label: "Search text", placeholder: "Artist and album" },
     albums: {
       search,
-      async manualSearch(album, track) {
-        const query = [trackSearchArtist(track), track.trackName, track.albumName]
-          .filter(Boolean)
-          .join(" ");
+      async manualSearch(album, track, input?: string) {
+        const query = input || buildUsenetSearchQueries(track)[0];
+        if (!query) throw new DownloadSourceError("Type a search text for this track");
         const releases = tidarr
           ? await getDownloadClient("tidarr").search(query)
           : await prowlarrClient.search(query, { limit: MANUAL_RESULTS });
@@ -282,7 +285,8 @@ function nzbSource(id: NzbSourceId) {
       if (!item) {
         if (await client.getQueueItem(nzbId)) return { done: false };
         item = await client.getHistoryItem(nzbId);
-        if (!item) throw new DownloadSourceError(`The ${label} download left the download client`);
+        if (!item)
+          throw new DownloadUnlistedError(`The ${label} download left the download client`);
       }
       const state = historyState(item);
       if (state === "pending") return { done: false };
@@ -312,15 +316,16 @@ function nzbSource(id: NzbSourceId) {
       );
       const named = await Promise.all(
         [...byClient].map(async ([key, group]) => {
-          const queued = new Set(
-            await getUsenetClient(key)
-              .queuedIds()
-              .catch(() => []),
-          );
-          return group.filter((id) => queued.has(id.slice(key.length + 1)));
+          const queued = await getUsenetClient(key)
+            .queued()
+            .catch(() => new Map<string, number | null>());
+          return group.flatMap((id) => {
+            const nzbId = id.slice(key.length + 1);
+            return queued.has(nzbId) ? [[id, queued.get(nzbId) ?? null] as const] : [];
+          });
         }),
       );
-      return new Set(named.flat());
+      return new Map(named.flat());
     },
     // A download Aurral no longer wants leaves the client with its files.
     // Removal counts only once the client confirms it or no longer lists it.
@@ -341,26 +346,59 @@ function nzbSource(id: NzbSourceId) {
   } satisfies DownloadSource;
 }
 
+type UsenetAlbumResult = {
+  id: string;
+  title: string;
+  artist: string;
+  trackCount: number | null;
+  size?: number | null;
+  indexer?: string | null;
+  format?: string | null;
+  qualityTier?: string | null;
+  data: {
+    guid: string | null;
+    title: string;
+    downloadUrl: string;
+    indexerId: number | null;
+    indexer: string | null;
+    score: number;
+  };
+};
+
+function tierFormatName(tier: string | null) {
+  return tier ? (tier.split("-")[0]?.toUpperCase() ?? null) : null;
+}
+
+function releaseDataPayload(release: UsenetRelease, title: string, score: number) {
+  return {
+    guid: release.guid ?? null,
+    title,
+    downloadUrl: release.downloadUrl ?? "",
+    indexerId: release.indexerId ?? null,
+    indexer: release.indexer ?? null,
+    score,
+  };
+}
+
 function albumResult(
   release: UsenetRelease,
   album: string | null,
   artist: string | null | undefined,
   score: number,
-) {
+): UsenetAlbumResult {
   const title = String(release.title || "").trim();
+  const tier = classifyAdvertisedQuality(title);
+  const data = releaseDataPayload(release, title, score);
   return {
-    id: releaseIdentity(release.guid) || String(release.downloadUrl || title),
+    id: releaseIdentity(release.guid) || data.downloadUrl || title,
     title: album || title,
     artist: String(artist || "").trim() || title,
     trackCount: release.tracks ?? null,
-    data: {
-      guid: release.guid ?? null,
-      title,
-      downloadUrl: release.downloadUrl ?? "",
-      indexerId: release.indexerId ?? null,
-      indexer: release.indexer ?? null,
-      score,
-    },
+    size: release.size ?? null,
+    indexer: data.indexer,
+    format: tierFormatName(tier),
+    qualityTier: tier,
+    data,
   };
 }
 

@@ -1,3 +1,4 @@
+import { GUEST } from "../utils/server.ts";
 import { queryOptions } from "@tanstack/react-query";
 import { parseResponse } from "hono/client";
 
@@ -12,7 +13,11 @@ import {
   libraryRecordId,
 } from "../utils/libraryTrackNavigation.ts";
 
-export const RESOLVE_KINDS = ["artist", "album", "library-artist", "library-album"];
+export const RESOLVE_KINDS = [
+  "artist",
+  "album",
+  ...(!GUEST ? ["library-artist", "library-album"] : []),
+];
 
 const text = (value: unknown) => String(value ?? "").trim();
 
@@ -99,15 +104,20 @@ function buildCatalogLinkQuery(kind: string, params: URLSearchParams) {
   };
 }
 
+export function resolveCatalogIds(
+  query: ReturnType<typeof buildCatalogLinkQuery>["query"],
+  signal?: AbortSignal,
+) {
+  return parseResponse(discoveryClient.playlists.links.$get({ query }, { init: { signal } }));
+}
+
 async function resolveCatalog(
   kind: string,
   params: URLSearchParams,
   signal: AbortSignal | undefined,
 ) {
   const { artistName, albumName, query } = buildCatalogLinkQuery(kind, params);
-  const { artistMbid, albumMbid } = await parseResponse(
-    discoveryClient.playlists.links.$get({ query }, { init: { signal } }),
-  );
+  const { artistMbid, albumMbid } = await resolveCatalogIds(query, signal);
   if (!artistMbid) throw notFound(`Couldn't find ${artistName} in MusicBrainz`);
   if (kind === "album" && albumMbid) {
     return releaseTarget(artistMbid, albumMbid, artistName, albumName);
@@ -156,7 +166,7 @@ async function resolveLibraryAlbum(params: URLSearchParams, signal: AbortSignal 
   return { to: albumPath(libraryId) };
 }
 
-export function resolveLinkTarget(
+function resolveLinkTarget(
   kind: string,
   params: URLSearchParams,
   { signal }: { signal?: AbortSignal } = {},

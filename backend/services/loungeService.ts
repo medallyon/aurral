@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import { db } from "../config/db-sqlite.ts";
+import { userOps } from "../db/helpers/index.ts";
 import type {
   LibraryAlbumsRow,
   LibraryArtistsRow,
@@ -13,17 +15,33 @@ import {
   LOUNGE_MAX_LISTENERS,
   LOUNGE_MAX_QUEUE_ITEMS,
   type LoungeAddedBy,
+  type LoungeAlbumDetail,
+  type LoungeAlbumPage,
+  type LoungeArtistPage,
+  type LoungeBrowseAlbum,
+  type LoungeBrowseArtist,
+  type LoungeBrowseTrack,
   type LoungeColorSlot,
   type LoungeEndReason,
   type LoungeGuestSearchResult,
   type LoungeParticipant,
   type LoungePlaybackState,
+  type LoungeSearchResponse,
   type LoungeSnapshot,
   type LoungeSummary,
   type LoungeTrack,
 } from "../../lib/lounge.ts";
+import { canAccessCollections } from "../../lib/permissions.ts";
+import { toResolvedUser } from "./auth.ts";
+import { downloadTracker } from "./downloadJobs/downloadTracker.ts";
+import { canAccessJob } from "./downloadJobs/jobAccess.ts";
 import { hasPeerLocalAlbum, resolvePeerStreamFile } from "./friendLibraries/peerExport.ts";
-import { getLibrarySearchPage } from "./libraryQueryService.ts";
+import {
+  getLibraryAlbumSummaryPage,
+  getLibraryArtistPage,
+  getLibraryForAlbumIds,
+  getLibrarySearchPage,
+} from "./libraryQueryService.ts";
 import { getShareInstance, SHARE_ORIGIN } from "./shareLinks/store.ts";
 import { getShareTunnelState, onShareTunnelStateChange } from "./shareLinks/tunnel.ts";
 import { bindLoungeTransport, loungeTransport } from "./loungeTransport.ts";
@@ -53,6 +71,7 @@ export type LoungeTrackInput = {
   libraryTrackId?: number | null;
   libraryAlbumId?: number | null;
   libraryArtistId?: number | null;
+  playlistJobId?: string | null;
   trackMbid?: string | null;
   albumMbid?: string | null;
   artistMbid?: string | null;
@@ -171,6 +190,21 @@ function defaultIsLocalTrackPlayable(albumId: number | null, trackId: number | n
   return Boolean(resolvePeerStreamFile(albumId, trackId));
 }
 
+function defaultResolvePlaylistJobFile(
+  hostUserId: number,
+  jobId: string,
+): { path: string; format: string | null } | null {
+  const job = downloadTracker.getJob(jobId);
+  if (!job || job.status !== "done" || !job.finalPath) return null;
+  const hostUser = hostUserId > 0 ? toResolvedUser(userOps.getUserById(hostUserId)) : undefined;
+  if (hostUserId > 0 && (!hostUser || !canAccessCollections(hostUser))) return null;
+  if (!canAccessJob(hostUser ?? undefined, job)) return null;
+  return {
+    path: job.finalPath,
+    format: path.extname(job.finalPath).slice(1).toLowerCase() || null,
+  };
+}
+
 function defaultResolveLocalTrack(albumId: number, trackId: number): LocalPlayableTrackRow | null {
   if (!isPositiveInt(albumId) || !isPositiveInt(trackId)) return null;
   return findLocalTrackStmt.get(albumId, trackId, albumId) ?? null;
@@ -206,26 +240,201 @@ function toGuestSearchResult(
   };
 }
 
-function defaultSearchLocalTracks(rawQuery: string, limit: number): LoungeGuestSearchResult[] {
+function parseReleaseYear(releaseDate: string | null | undefined): number | null {
+  if (!releaseDate) return null;
+  const match = releaseDate.match(/^(\d{4})/);
+  if (!match?.[1]) return null;
+  const year = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(year) && year > 0 ? year : null;
+}
+
+function toBrowseAlbumSummary(
+  summary: ReturnType<typeof getLibraryAlbumSummaryPage>[number],
+): LoungeBrowseAlbum {
+  return {
+    albumId: summary.id,
+    artistId: summary.artistId,
+    title: summary.title,
+    artist: summary.albumArtist || summary.artist.name || "Unknown Artist",
+    year: parseReleaseYear(summary.releaseDate),
+    trackCount: summary.songCount,
+  };
+}
+
+function defaultSearchLocalLibrary(rawQuery: string, limit: number): LoungeSearchResponse {
   const trimmed = rawQuery.trim();
-  if (!trimmed) return [];
+  if (!trimmed) return { results: [], artists: [], albums: [] };
   const bounded = Math.max(1, Math.min(30, Math.floor(limit)));
   const page = getLibrarySearchPage({
     source: "local",
     availableOnly: true,
     query: trimmed,
-    artistLimit: 0,
-    albumLimit: 0,
+    artistLimit: 4,
+    albumLimit: 6,
     songLimit: bounded,
   });
-  const albumsById = new Map(page.tracks.albums.map((album) => [album.id, album]));
-  const artistsById = new Map(page.tracks.artists.map((artist) => [artist.id, artist]));
+  const trackAlbumsById = new Map(page.tracks.albums.map((album) => [album.id, album]));
+  const trackArtistsById = new Map(page.tracks.artists.map((artist) => [artist.id, artist]));
   const results: LoungeGuestSearchResult[] = [];
   for (const track of page.tracks.tracks) {
-    const item = toGuestSearchResult(track, albumsById, artistsById);
+    const item = toGuestSearchResult(track, trackAlbumsById, trackArtistsById);
     if (item) results.push(item);
   }
-  return results;
+  const artists: LoungeBrowseArtist[] = page.artists.map((artist) => ({
+    artistId: artist.id,
+    name: artist.name,
+    albumCount: artist.albumCount,
+  }));
+  const albumArtistsById = new Map(page.albums.artists.map((artist) => [artist.id, artist]));
+  const albums: LoungeBrowseAlbum[] = page.albums.albums.map((album) => ({
+    albumId: album.id,
+    artistId: album.artistId,
+    title: album.title,
+    artist: album.albumArtist || albumArtistsById.get(album.artistId)?.name || "Unknown Artist",
+    year: parseReleaseYear(album.releaseDate),
+    trackCount: album.trackIds.length,
+  }));
+  return { results, artists, albums };
+}
+
+function defaultGetRecentLocalAlbums(offset: number, limit: number): LoungeAlbumPage {
+  const safeOffset = Math.max(0, Math.floor(offset));
+  const bounded = Math.max(1, Math.min(24, Math.floor(limit)));
+  const rows = getLibraryAlbumSummaryPage({
+    source: "local",
+    availableOnly: true,
+    type: "newest",
+    offset: safeOffset,
+    limit: bounded + 1,
+  });
+  const hasMore = rows.length > bounded;
+  return {
+    albums: rows.slice(0, bounded).map(toBrowseAlbumSummary),
+    nextOffset: hasMore ? safeOffset + bounded : null,
+  };
+}
+
+function defaultGetLocalArtists(offset: number, limit: number): LoungeArtistPage {
+  const safeOffset = Math.max(0, Math.floor(offset));
+  const bounded = Math.max(1, Math.min(50, Math.floor(limit)));
+  const page = getLibraryArtistPage({
+    source: "local",
+    availableOnly: true,
+    includeStats: false,
+    offset: safeOffset,
+    limit: bounded + 1,
+  });
+  const hasMore = page.artists.length > bounded;
+  return {
+    artists: page.artists.slice(0, bounded).map((artist) => ({
+      artistId: artist.id,
+      name: artist.name,
+      albumCount: artist.albumCount,
+    })),
+    nextOffset: hasMore ? safeOffset + bounded : null,
+  };
+}
+
+function defaultGetLocalArtistAlbums(
+  artistId: number,
+): { artist: LoungeBrowseArtist; albums: LoungeBrowseAlbum[] } | null {
+  if (!isPositiveInt(artistId)) return null;
+  const rows = getLibraryAlbumSummaryPage({
+    source: "local",
+    availableOnly: true,
+    artistId,
+    type: "alphabeticalByName",
+    limit: 100,
+  });
+  const [first] = rows;
+  if (!first) return null;
+  const albums = rows.map(toBrowseAlbumSummary).sort((a, b) => {
+    const yearA = a.year ?? -1;
+    const yearB = b.year ?? -1;
+    if (yearA !== yearB) return yearB - yearA;
+    return a.title.localeCompare(b.title);
+  });
+  return {
+    artist: {
+      artistId: first.artist.id,
+      name: first.artist.name,
+      albumCount: albums.length,
+    },
+    albums,
+  };
+}
+
+function selectLocalAlbumTrackFile(
+  files: ReturnType<typeof getLibraryForAlbumIds>["tracks"][number]["files"],
+  albumId: number,
+) {
+  const matchesAlbum = (entry: (typeof files)[number]) =>
+    entry.available && (entry.albumId === albumId || entry.albumId === null);
+  return (
+    files.find((entry) => matchesAlbum(entry) && entry.source === "aurral") ??
+    files.find(
+      (entry) => matchesAlbum(entry) && (entry.source === "aurral" || entry.source === "readonly"),
+    ) ??
+    null
+  );
+}
+
+function compareBrowseTracks(a: LoungeBrowseTrack, b: LoungeBrowseTrack) {
+  const discDiff = (a.discNumber ?? 1) - (b.discNumber ?? 1);
+  if (discDiff !== 0) return discDiff;
+  const trackDiff = (a.trackNumber ?? 9999) - (b.trackNumber ?? 9999);
+  if (trackDiff !== 0) return trackDiff;
+  return a.title.localeCompare(b.title);
+}
+
+function toBrowseAlbumTrack(
+  track: ReturnType<typeof getLibraryForAlbumIds>["tracks"][number],
+  album: ReturnType<typeof getLibraryForAlbumIds>["albums"][number],
+  artistName: string,
+): LoungeBrowseTrack | null {
+  const membership = track.albums.find((entry) => entry.albumId === album.id);
+  const file = membership ? selectLocalAlbumTrackFile(track.files, album.id) : null;
+  if (!membership || !file) return null;
+  return {
+    trackId: track.id,
+    albumId: album.id,
+    artistId: album.artistId,
+    title: track.title,
+    artist: track.artistName || artistName,
+    album: album.title,
+    durationMs: file.durationMs ?? null,
+    discNumber: membership.discNumber,
+    trackNumber: membership.trackNumber,
+  };
+}
+
+function defaultGetLocalAlbumDetail(albumId: number): LoungeAlbumDetail | null {
+  if (!isPositiveInt(albumId)) return null;
+  const library = getLibraryForAlbumIds({
+    source: "local",
+    availableOnly: true,
+    ids: [albumId],
+  });
+  const album = library.albums.find((entry) => entry.id === albumId);
+  if (!album) return null;
+  const artist = library.artists.find((entry) => entry.id === album.artistId);
+  const artistName = album.albumArtist || artist?.name || "Unknown Artist";
+  const tracks = library.tracks
+    .map((track) => toBrowseAlbumTrack(track, album, artistName))
+    .filter((entry): entry is LoungeBrowseTrack => entry !== null);
+  if (!tracks.length) return null;
+  tracks.sort(compareBrowseTracks);
+  return {
+    album: {
+      albumId: album.id,
+      artistId: album.artistId,
+      title: album.title,
+      artist: artistName,
+      year: parseReleaseYear(album.releaseDate),
+      trackCount: tracks.length,
+    },
+    tracks,
+  };
 }
 
 type GuestSession = {
@@ -254,6 +463,7 @@ type InternalLounge = {
   guestQueueEnabled: boolean;
   playback: LoungePlaybackState;
   queue: LoungeTrack[];
+  playlistJobIdByEntryId: Map<string, string>;
   participants: Map<string, LoungeParticipant>;
   userParticipantIds: Map<number, string>;
   guestSessionsByToken: Map<string, GuestSession>;
@@ -267,8 +477,19 @@ export type LoungeManagerHooks = {
   buildInviteUrl?: (shareToken: string) => string;
   getTunnelState?: () => string;
   isLocalTrackPlayable?: (albumId: number | null, trackId: number | null) => boolean;
+  resolvePlaylistJobFile?: (
+    hostUserId: number,
+    jobId: string,
+  ) => { path: string; format: string | null } | null;
   resolveLocalTrack?: (albumId: number, trackId: number) => LocalPlayableTrackRow | null;
   searchLocalTracks?: (query: string, limit: number) => LoungeGuestSearchResult[];
+  searchLocalLibrary?: (query: string, limit: number) => LoungeSearchResponse;
+  getRecentLocalAlbums?: (offset: number, limit: number) => LoungeAlbumPage;
+  getLocalArtists?: (offset: number, limit: number) => LoungeArtistPage;
+  getLocalArtistAlbums?: (
+    artistId: number,
+  ) => { artist: LoungeBrowseArtist; albums: LoungeBrowseAlbum[] } | null;
+  getLocalAlbumDetail?: (albumId: number) => LoungeAlbumDetail | null;
   hasLocalAlbum?: (albumId: number) => boolean;
   onBroadcastUserState?: (userId: number, snapshot: LoungeSnapshot) => void;
   onNotifyUserEnded?: (userId: number, loungeId: string, reason: LoungeEndReason) => void;
@@ -277,16 +498,94 @@ export type LoungeManagerHooks = {
   isClientConnected?: (clientId: string, userId: number) => boolean;
 };
 
+function resolveBrowseHooks(hooks: LoungeManagerHooks) {
+  const customSearchTracks = hooks.searchLocalTracks;
+  return {
+    searchLocalLibrary:
+      hooks.searchLocalLibrary ??
+      (customSearchTracks
+        ? (query: string, limit: number): LoungeSearchResponse => ({
+            results: customSearchTracks(query, limit),
+            artists: [],
+            albums: [],
+          })
+        : defaultSearchLocalLibrary),
+    getRecentLocalAlbums: hooks.getRecentLocalAlbums ?? defaultGetRecentLocalAlbums,
+    getLocalArtists: hooks.getLocalArtists ?? defaultGetLocalArtists,
+    getLocalArtistAlbums: hooks.getLocalArtistAlbums ?? defaultGetLocalArtistAlbums,
+    getLocalAlbumDetail: hooks.getLocalAlbumDetail ?? defaultGetLocalAlbumDetail,
+  };
+}
+
+function resolveManagerDependencies(hooks: LoungeManagerHooks) {
+  return {
+    now: hooks.now ?? (() => Date.now()),
+    buildInviteUrl:
+      hooks.buildInviteUrl ??
+      ((shareToken: string) => `${SHARE_ORIGIN}/l/${getShareInstance().id}/${shareToken}`),
+    getTunnelState: hooks.getTunnelState ?? (() => getShareTunnelState()),
+    isLocalTrackPlayable: hooks.isLocalTrackPlayable ?? defaultIsLocalTrackPlayable,
+    resolvePlaylistJobFile: hooks.resolvePlaylistJobFile ?? defaultResolvePlaylistJobFile,
+    resolveLocalTrack: hooks.resolveLocalTrack ?? defaultResolveLocalTrack,
+    hasLocalAlbum: hooks.hasLocalAlbum ?? hasPeerLocalAlbum,
+    ...resolveBrowseHooks(hooks),
+  };
+}
+
+function buildQueuedLoungeTrack(row: LocalPlayableTrackRow, actor: LoungeAddedBy): LoungeTrack {
+  return {
+    entryId: `lg_${crypto.randomBytes(8).toString("base64url")}`,
+    title: row.track_title,
+    artist: row.track_artist_name || row.artist_name,
+    album: row.album_title,
+    durationMs: row.duration_ms ?? null,
+    libraryTrackId: row.track_id,
+    libraryAlbumId: row.album_id,
+    libraryArtistId: row.artist_id,
+    trackMbid: row.track_mbid ?? null,
+    albumMbid: row.album_mbid ?? null,
+    artistMbid: row.artist_mbid ?? null,
+    artworkUrl: `/api/library/artwork/album/${row.album_id}`,
+    guestStreamable: true,
+    addedBy: actor,
+  };
+}
+
+function remainingQueueCapacity(lounge: InternalLounge, actor: LoungeAddedBy): number {
+  const remainingTotal = LOUNGE_MAX_QUEUE_ITEMS - lounge.queue.length;
+  if (remainingTotal <= 0) {
+    throw new LoungeError(409, "queue_full", "The Lounge queue is full.");
+  }
+  if (actor.isHost) return remainingTotal;
+  const actorCount = lounge.queue.filter(
+    (item) => item.addedBy.participantId === actor.participantId,
+  ).length;
+  const actorCap = LOUNGE_MAX_GUEST_QUEUED_PER_USER - actorCount;
+  if (actorCap <= 0) {
+    throw new LoungeError(
+      429,
+      "guest_queue_limit",
+      `You can queue up to ${LOUNGE_MAX_GUEST_QUEUED_PER_USER} tracks at a time.`,
+    );
+  }
+  return Math.min(remainingTotal, actorCap);
+}
+
 export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
-  const now = hooks.now ?? (() => Date.now());
-  const buildInviteUrl =
-    hooks.buildInviteUrl ??
-    ((shareToken: string) => `${SHARE_ORIGIN}/l/${getShareInstance().id}/${shareToken}`);
-  const getTunnelState = hooks.getTunnelState ?? (() => getShareTunnelState());
-  const isLocalTrackPlayable = hooks.isLocalTrackPlayable ?? defaultIsLocalTrackPlayable;
-  const resolveLocalTrack = hooks.resolveLocalTrack ?? defaultResolveLocalTrack;
-  const searchLocalTracks = hooks.searchLocalTracks ?? defaultSearchLocalTracks;
-  const hasLocalAlbum = hooks.hasLocalAlbum ?? hasPeerLocalAlbum;
+  const {
+    now,
+    buildInviteUrl,
+    getTunnelState,
+    isLocalTrackPlayable,
+    resolvePlaylistJobFile,
+    resolveLocalTrack,
+    hasLocalAlbum,
+    searchLocalLibrary,
+    getRecentLocalAlbums,
+    getLocalArtists,
+    getLocalArtistAlbums,
+    getLocalAlbumDetail,
+  } = resolveManagerDependencies(hooks);
 
   const loungesById = new Map<string, InternalLounge>();
   const loungeIdByToken = new Map<string, string>();
@@ -307,12 +606,22 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
   });
 
   const toLoungeTrack = (
+    hostUserId: number,
     input: LoungeTrackInput,
     addedBy: LoungeAddedBy,
+    playlistJobs: Map<string, string>,
     existingByEntryId?: Map<string, LoungeTrack>,
   ): LoungeTrack => {
     const libraryAlbumId = optionalPositiveInt(input.libraryAlbumId);
     const libraryTrackId = optionalPositiveInt(input.libraryTrackId);
+    const localPlayable = isLocalTrackPlayable(libraryAlbumId, libraryTrackId);
+    const rawPlaylistJobId = optionalTrimmed(input.playlistJobId);
+    const hasPlaylistJob = Boolean(
+      rawPlaylistJobId && resolvePlaylistJobFile(hostUserId, rawPlaylistJobId),
+    );
+    if (hasPlaylistJob && rawPlaylistJobId) {
+      playlistJobs.set(input.entryId, rawPlaylistJobId);
+    }
     return {
       entryId: input.entryId,
       title: input.title.trim().slice(0, 300) || "Untitled track",
@@ -326,7 +635,7 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
       albumMbid: optionalTrimmed(input.albumMbid),
       artistMbid: optionalTrimmed(input.artistMbid),
       artworkUrl: artworkUrlWithoutCredentials(input.artworkUrl),
-      guestStreamable: isLocalTrackPlayable(libraryAlbumId, libraryTrackId),
+      guestStreamable: localPlayable || hasPlaylistJob,
       addedBy: existingByEntryId?.get(input.entryId)?.addedBy ?? addedBy,
     };
   };
@@ -367,6 +676,7 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
       ),
       participants: [...lounge.participants.values()],
       serverTimeMs: now(),
+      browse: true,
     };
     if (audience === "guest" && base.playback.currentTrack) {
       base.playback = {
@@ -564,6 +874,7 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
         updatedAtMs: timestamp,
       },
       queue: [],
+      playlistJobIdByEntryId: new Map(),
       participants: new Map(),
       userParticipantIds: new Map([[input.hostUserId, hostParticipantId]]),
       guestSessionsByToken: new Map(),
@@ -573,12 +884,14 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
     };
 
     const hostTag = hostAddedBy(lounge);
+    const playlistJobs = new Map<string, string>();
     lounge.playback.currentTrack = input.playback.currentTrack
-      ? toLoungeTrack(input.playback.currentTrack, hostTag)
+      ? toLoungeTrack(input.hostUserId, input.playback.currentTrack, hostTag, playlistJobs)
       : null;
     lounge.queue = input.queue
       .slice(0, LOUNGE_MAX_QUEUE_ITEMS)
-      .map((item) => toLoungeTrack(item, hostTag));
+      .map((item) => toLoungeTrack(input.hostUserId, item, hostTag, playlistJobs));
+    lounge.playlistJobIdByEntryId = playlistJobs;
     lounge.participants.set(hostParticipantId, {
       id: hostParticipantId,
       name: hostName,
@@ -732,9 +1045,16 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
     const hostTag = hostAddedBy(lounge);
     const timestamp = now();
 
+    const playlistJobs = new Map<string, string>();
     lounge.playback = {
       currentTrack: input.playback.currentTrack
-        ? toLoungeTrack(input.playback.currentTrack, hostTag, existingByEntryId)
+        ? toLoungeTrack(
+            lounge.hostUserId,
+            input.playback.currentTrack,
+            hostTag,
+            playlistJobs,
+            existingByEntryId,
+          )
         : null,
       isPlaying: Boolean(input.playback.isPlaying),
       positionMs: Math.max(0, Math.round(input.playback.positionMs || 0)),
@@ -742,7 +1062,10 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
     };
     lounge.queue = input.queue
       .slice(0, LOUNGE_MAX_QUEUE_ITEMS)
-      .map((item) => toLoungeTrack(item, hostTag, existingByEntryId));
+      .map((item) =>
+        toLoungeTrack(lounge.hostUserId, item, hostTag, playlistJobs, existingByEntryId),
+      );
+    lounge.playlistJobIdByEntryId = playlistJobs;
     lounge.revision += 1;
 
     broadcastLoungeState(lounge);
@@ -838,56 +1161,63 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
     return buildSnapshot(lounge, "host");
   };
 
+  const enqueueTracksInternal = (
+    lounge: InternalLounge,
+    actor: LoungeAddedBy,
+    trackInputs: readonly { albumId: number; trackId: number }[],
+  ): { added: LoungeTrack[]; skipped: number } => {
+    if (!actor.isHost && !lounge.guestQueueEnabled) {
+      throw new LoungeError(403, "queue_locked", "The host has locked guest queueing.");
+    }
+    if (!trackInputs.length) return { added: [], skipped: 0 };
+
+    const capacity = remainingQueueCapacity(lounge, actor);
+    const added: LoungeTrack[] = [];
+    let skipped = 0;
+    for (const trackInput of trackInputs) {
+      if (added.length >= capacity) {
+        skipped += 1;
+        continue;
+      }
+      const row = resolveLocalTrack(trackInput.albumId, trackInput.trackId);
+      if (!row) {
+        if (trackInputs.length === 1) {
+          throw new LoungeError(
+            404,
+            "track_not_found",
+            "That track is not available in this Library.",
+          );
+        }
+        skipped += 1;
+        continue;
+      }
+      added.push(buildQueuedLoungeTrack(row, actor));
+    }
+
+    if (!added.length) {
+      throw new LoungeError(
+        404,
+        "track_not_found",
+        "None of those tracks are available in this Library.",
+      );
+    }
+
+    lounge.queue = [...lounge.queue, ...added];
+    lounge.revision += 1;
+    broadcastLoungeState(lounge);
+    return { added, skipped };
+  };
+
   const enqueueTrackInternal = (
     lounge: InternalLounge,
     actor: LoungeAddedBy,
     trackInput: { albumId: number; trackId: number },
   ): LoungeTrack => {
-    if (!actor.isHost && !lounge.guestQueueEnabled) {
-      throw new LoungeError(403, "queue_locked", "The host has locked guest queueing.");
-    }
-    if (lounge.queue.length >= LOUNGE_MAX_QUEUE_ITEMS) {
-      throw new LoungeError(409, "queue_full", "The Lounge queue is full.");
-    }
-    if (!actor.isHost) {
-      const actorCount = lounge.queue.filter(
-        (item) => item.addedBy.participantId === actor.participantId,
-      ).length;
-      if (actorCount >= LOUNGE_MAX_GUEST_QUEUED_PER_USER) {
-        throw new LoungeError(
-          429,
-          "guest_queue_limit",
-          `You can queue up to ${LOUNGE_MAX_GUEST_QUEUED_PER_USER} tracks at a time.`,
-        );
-      }
-    }
-
-    const row = resolveLocalTrack(trackInput.albumId, trackInput.trackId);
-    if (!row) {
+    const [track] = enqueueTracksInternal(lounge, actor, [trackInput]).added;
+    if (!track) {
       throw new LoungeError(404, "track_not_found", "That track is not available in this Library.");
     }
-
-    const entry: LoungeTrack = {
-      entryId: `lg_${crypto.randomBytes(8).toString("base64url")}`,
-      title: row.track_title,
-      artist: row.track_artist_name || row.artist_name,
-      album: row.album_title,
-      durationMs: row.duration_ms ?? null,
-      libraryTrackId: row.track_id,
-      libraryAlbumId: row.album_id,
-      libraryArtistId: row.artist_id,
-      trackMbid: row.track_mbid ?? null,
-      albumMbid: row.album_mbid ?? null,
-      artistMbid: row.artist_mbid ?? null,
-      artworkUrl: `/api/library/artwork/album/${row.album_id}`,
-      guestStreamable: true,
-      addedBy: actor,
-    };
-
-    lounge.queue = [...lounge.queue, entry];
-    lounge.revision += 1;
-    broadcastLoungeState(lounge);
-    return entry;
+    return track;
   };
 
   const enqueueAsUser = (
@@ -917,6 +1247,34 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
     };
   };
 
+  const enqueueBatchAsUser = (
+    loungeId: string,
+    userId: number,
+    trackInputs: readonly { albumId: number; trackId: number }[],
+  ) => {
+    const lounge = requireLoungeById(loungeId);
+    const participantId = lounge.userParticipantIds.get(userId);
+    const participant = participantId ? lounge.participants.get(participantId) : null;
+    if (!participant) {
+      throw new LoungeError(403, "not_in_lounge", "Join the Lounge first to add tracks.");
+    }
+    const { added, skipped } = enqueueTracksInternal(
+      lounge,
+      {
+        participantId: participant.id,
+        name: participant.name,
+        colorSlot: participant.colorSlot,
+        isHost: participant.kind === "host",
+      },
+      trackInputs,
+    );
+    return {
+      added,
+      skipped,
+      lounge: buildSnapshot(lounge, participant.kind === "host" ? "host" : "user"),
+    };
+  };
+
   const getPublicInfoByToken = (shareToken: string) => {
     const loungeId = loungeIdByToken.get(shareToken);
     if (!loungeId) return null;
@@ -928,6 +1286,7 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
       listenerCount: lounge.participants.size,
       isPlaying: Boolean(lounge.playback.currentTrack && lounge.playback.isPlaying),
       guestQueueEnabled: lounge.guestQueueEnabled,
+      browse: true as const,
     };
   };
 
@@ -1066,17 +1425,79 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
     };
   };
 
+  const requireGuestBrowser = (shareToken: string, guestToken: string | null | undefined) => {
+    const { lounge } = requireGuest(shareToken, guestToken);
+    if (!lounge.guestQueueEnabled) {
+      throw new LoungeError(403, "queue_locked", "The host has locked guest search and queueing.");
+    }
+    return lounge;
+  };
+
+  const searchLibraryAsGuest = (
+    shareToken: string,
+    guestToken: string | null | undefined,
+    query: string,
+    limit = 12,
+  ): LoungeSearchResponse => {
+    requireGuestBrowser(shareToken, guestToken);
+    return searchLocalLibrary(query, limit);
+  };
+
   const searchAsGuest = (
     shareToken: string,
     guestToken: string | null | undefined,
     query: string,
     limit = 20,
+  ) => searchLibraryAsGuest(shareToken, guestToken, query, limit).results;
+
+  const getGuestRecentAlbums = (
+    shareToken: string,
+    guestToken: string | null | undefined,
+    offset = 0,
+    limit = 12,
+  ): LoungeAlbumPage => {
+    requireGuestBrowser(shareToken, guestToken);
+    return getRecentLocalAlbums(offset, limit);
+  };
+
+  const getGuestArtists = (
+    shareToken: string,
+    guestToken: string | null | undefined,
+    offset = 0,
+    limit = 24,
+  ): LoungeArtistPage => {
+    requireGuestBrowser(shareToken, guestToken);
+    return getLocalArtists(offset, limit);
+  };
+
+  const getGuestArtistAlbums = (
+    shareToken: string,
+    guestToken: string | null | undefined,
+    artistId: number,
   ) => {
-    const { lounge } = requireGuest(shareToken, guestToken);
-    if (!lounge.guestQueueEnabled) {
-      throw new LoungeError(403, "queue_locked", "The host has locked guest search and queueing.");
+    requireGuestBrowser(shareToken, guestToken);
+    const result = getLocalArtistAlbums(artistId);
+    if (!result) {
+      throw new LoungeError(
+        404,
+        "artist_not_found",
+        "That artist is not available in this Library.",
+      );
     }
-    return searchLocalTracks(query, limit);
+    return result;
+  };
+
+  const getGuestAlbumDetail = (
+    shareToken: string,
+    guestToken: string | null | undefined,
+    albumId: number,
+  ): LoungeAlbumDetail => {
+    requireGuestBrowser(shareToken, guestToken);
+    const detail = getLocalAlbumDetail(albumId);
+    if (!detail) {
+      throw new LoungeError(404, "album_not_found", "That album is not available in this Library.");
+    }
+    return detail;
   };
 
   const searchAsUser = (loungeId: string, userId: number, query: string, limit = 20) => {
@@ -1089,7 +1510,7 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
     if (participant.kind !== "host" && !lounge.guestQueueEnabled) {
       throw new LoungeError(403, "queue_locked", "The host has locked guest search and queueing.");
     }
-    return searchLocalTracks(query, limit);
+    return searchLocalLibrary(query, limit).results;
   };
 
   const enqueueAsGuest = (
@@ -1121,19 +1542,34 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
     return lounge.queue.find((item) => item.entryId === entryId) ?? null;
   };
 
+  const resolveScopedStreamEntry = (lounge: InternalLounge, entryId: string) => {
+    const entry = findScopedLoungeTrack(lounge, entryId);
+    if (!entry) return null;
+    const jobId = lounge.playlistJobIdByEntryId.get(entry.entryId);
+    const file =
+      (isPositiveInt(entry.libraryAlbumId) && isPositiveInt(entry.libraryTrackId)
+        ? resolvePeerStreamFile(entry.libraryAlbumId, entry.libraryTrackId)
+        : null) ?? (jobId ? resolvePlaylistJobFile(lounge.hostUserId, jobId) : null);
+    if (!file) return null;
+    return { entry, file };
+  };
+
+  const resolveUserStreamEntry = (loungeId: string, userId: number, entryId: string) => {
+    const lounge = loungesById.get(loungeId);
+    if (!lounge) throw new LoungeError(404, "not_found", "Lounge not found.");
+    if (!lounge.userParticipantIds.has(userId)) {
+      throw new LoungeError(403, "not_in_lounge", "Join the Lounge to stream tracks.");
+    }
+    return resolveScopedStreamEntry(lounge, entryId);
+  };
+
   const resolveGuestStreamEntry = (
     shareToken: string,
     guestToken: string | null | undefined,
     entryId: string,
   ) => {
     const { lounge } = requireGuest(shareToken, guestToken);
-    const entry = findScopedLoungeTrack(lounge, entryId);
-    if (!entry || !isPositiveInt(entry.libraryAlbumId) || !isPositiveInt(entry.libraryTrackId)) {
-      return null;
-    }
-    const file = resolvePeerStreamFile(entry.libraryAlbumId, entry.libraryTrackId);
-    if (!file) return null;
-    return { entry, file };
+    return resolveScopedStreamEntry(lounge, entryId);
   };
 
   const resolveGuestArtworkAlbum = (
@@ -1181,13 +1617,20 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
     kickParticipant,
     removeQueuedTrack,
     enqueueAsUser,
+    enqueueBatchAsUser,
     searchAsUser,
     getPublicInfoByToken,
     joinAsGuest,
     leaveAsGuest,
     attachGuestStream,
     searchAsGuest,
+    searchLibraryAsGuest,
+    getGuestRecentAlbums,
+    getGuestArtists,
+    getGuestArtistAlbums,
+    getGuestAlbumDetail,
     enqueueAsGuest,
+    resolveUserStreamEntry,
     resolveGuestStreamEntry,
     resolveGuestArtworkAlbum,
     resolveGuestTime,

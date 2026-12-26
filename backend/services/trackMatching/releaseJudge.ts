@@ -1,8 +1,8 @@
 import { distance } from "fastest-levenshtein";
 import {
-  bestArtistSimilarity,
   comparePosition,
   compareRecording,
+  keyedArtistSimilarity,
   keySimilarity,
   MATCH_POLICY,
   normalizeMatchText,
@@ -10,14 +10,15 @@ import {
   parseListingTitle,
   prepareRecordingRequest,
   readRecordingMbid,
+  requestedArtistKeys,
   titleKey,
   titleMatchText,
 } from "./nativeMatcher.ts";
 import {
   labelContradictions,
+  type NameList,
   prepareVariantRequest,
   RELEASE_MIX_VARIANTS,
-  type NameList,
 } from "./semanticPolicy.ts";
 import {
   coreAlbumTitle,
@@ -46,6 +47,7 @@ const PLACEHOLDER_TITLE = /^(?:audio\s*)?track\s*\d{1,3}$/u;
 type ReleaseManifestTrack = Pick<
   BuiltReleaseManifestTrack,
   | "title"
+  | "titleAliases"
   | "artists"
   | "artistAliases"
   | "durationMs"
@@ -56,7 +58,10 @@ type ReleaseManifestTrack = Pick<
   | "recordingMbidAliases"
 >;
 
-type ReleaseManifest = Pick<BuiltReleaseManifest, "title" | "artistNames" | "secondaryTypes"> & {
+type ReleaseManifest = Pick<
+  BuiltReleaseManifest,
+  "title" | "albumAliases" | "artistNames" | "secondaryTypes"
+> & {
   tracks: ReleaseManifestTrack[];
 };
 
@@ -81,14 +86,24 @@ type ReleaseListing = {
   files?: ReleaseListingFile[];
 };
 
-type JudgedListing = Omit<ReleaseListing, "files"> & { files: ReleaseListingFile[] };
+type JudgedListing = Omit<ReleaseListing, "files"> & {
+  files: ReleaseListingFile[];
+};
 
 type Policy = typeof MATCH_POLICY;
 type Position = ReturnType<typeof comparePosition>;
 type VariantPrep = ReturnType<typeof prepareVariantRequest>;
 type TitleFacts = ReturnType<typeof titleFacts>;
 type TrackEntry = ReturnType<typeof trackRequest>;
-type PreparedManifest = { label: VariantPrep; tracks: TrackEntry[] };
+type PreparedManifest = {
+  label: VariantPrep;
+  tracks: TrackEntry[];
+  performers: string[];
+  performerWords: string[];
+  performerKeys: ReturnType<typeof requestedArtistKeys>;
+  releaseNames: string[];
+  ordered: boolean;
+};
 
 type PairEdge = {
   fileIndex: number;
@@ -105,6 +120,8 @@ type PairEdge = {
   titleSimilarity?: number;
 };
 
+type FileCandidate = ReturnType<typeof fileCandidate>;
+
 type JudgeContext = {
   listing: JudgedListing;
   policy: Policy;
@@ -112,6 +129,7 @@ type JudgeContext = {
   artistVouched: boolean;
   ordered: boolean;
   fileTitles: TitleFacts[];
+  fileCandidates: FileCandidate[];
   labels: Map<string, string[][] | null>;
 };
 
@@ -130,49 +148,66 @@ function performerNames(manifest: ReleaseManifest) {
   ].filter((name) => !isVariousArtistsCredit(name));
 }
 
-function containsWords(text: string | null | undefined, phrase: string) {
-  const words = normalizeMatchText(phrase);
-  return Boolean(words) && ` ${normalizeMatchText(text)} `.includes(` ${words} `);
-}
-
-function namesArtist(label: string | null | undefined, performers: string[], threshold: number) {
+function namesArtist(
+  label: string | null | undefined,
+  prepared: PreparedManifest,
+  threshold: number,
+) {
+  const paddedLabel = ` ${normalizeMatchText(label)} `;
   return (
-    performers.some((name) => containsWords(label, name)) ||
-    (bestArtistSimilarity(performers, [label]) ?? 0) >= threshold
+    prepared.performerWords.some((words) => paddedLabel.includes(` ${words} `)) ||
+    (keyedArtistSimilarity(prepared.performerKeys, [label]) ?? 0) >= threshold
   );
 }
 
 // An artist label that names no one on the release claims another artist.
 // "Various Artists" names no one.
-function artistConflict(label: string | null | undefined, performers: string[], policy: Policy) {
-  if (!label || isVariousArtistsCredit(label) || performers.length === 0) return false;
+function artistConflict(
+  label: string | null | undefined,
+  prepared: PreparedManifest,
+  policy: Policy,
+) {
+  if (!label || isVariousArtistsCredit(label) || prepared.performers.length === 0) {
+    return false;
+  }
   return (
-    !namesArtist(label, performers, policy.minArtistNonConflictSimilarity) &&
-    !performers.some((name) => otherScript(label, name))
+    !namesArtist(label, prepared, policy.minArtistNonConflictSimilarity) &&
+    !prepared.performers.some((name) => otherScript(label, name))
   );
 }
 
-function releaseName(manifest: ReleaseManifest) {
-  return normalizeMatchText(coreAlbumTitle(manifest.title));
+function releaseNames(manifest: ReleaseManifest) {
+  return [
+    ...new Set(
+      [manifest.title, ...(manifest.albumAliases || [])]
+        .map((title) => normalizeMatchText(coreAlbumTitle(title)))
+        .filter(Boolean),
+    ),
+  ];
 }
 
 // The parts of an album label that name an album: what is left after the
 // artist, years, discs, formats, and bracketed notes.
-function albumClaims(label: string | null | undefined, performers: string[], policy: Policy) {
+function albumClaims(label: string | null | undefined, prepared: PreparedManifest, policy: Policy) {
   return String(label || "")
     .replace(/[[({][^\])}]*[\])}]/gu, " - ")
     .split(/\s+[-–—]\s+|\s*[\\/|]\s*/u)
     .filter(
       (segment) =>
         !isVariousArtistsCredit(segment) &&
-        (bestArtistSimilarity(performers, [segment]) ?? 0) < policy.minArtistSimilarity,
+        (keyedArtistSimilarity(prepared.performerKeys, [segment]) ?? 0) <
+          policy.minArtistSimilarity,
     )
     .map((segment) => normalizeMatchText(coreAlbumTitle(segment)).split(" "))
     .map((words) => {
       let start = 0;
       let end = words.length;
-      while (start < end && isReleaseNoiseWord(words[start] ?? "")) start += 1;
-      while (end > start && isReleaseNoiseWord(words[end - 1] ?? "")) end -= 1;
+      while (start < end && isReleaseNoiseWord(words[start] ?? "")) {
+        start += 1;
+      }
+      while (end > start && isReleaseNoiseWord(words[end - 1] ?? "")) {
+        end -= 1;
+      }
       return words.slice(start, end).join(" ");
     })
     .filter(Boolean);
@@ -196,16 +231,15 @@ function similarity(left: string, right: string) {
 // artist, a year, or a format claims nothing.
 function albumConflict(
   label: string | null | undefined,
-  manifest: ReleaseManifest,
-  performers: string[],
+  prepared: PreparedManifest,
   policy: Policy,
 ) {
-  const release = releaseName(manifest);
-  const claims = albumClaims(label, performers, policy);
+  const releases = prepared.releaseNames;
+  if (releases.length === 0) return false;
+  const claims = albumClaims(label, prepared, policy);
   return (
-    Boolean(release) &&
     claims.length > 0 &&
-    !claims.some((claim) => namesAlbum(claim, release, policy))
+    !claims.some((claim) => releases.some((release) => namesAlbum(claim, release, policy)))
   );
 }
 
@@ -220,8 +254,10 @@ function labelVariants(prepared: VariantPrep, listing: JudgedListing) {
 }
 
 function trackRequest(manifest: ReleaseManifest, track: ReleaseManifestTrack) {
+  const titleAliases = names(track.titleAliases);
   const request = {
     title: track.title,
+    titleAliases,
     artists: names(track.artists),
     artistAliases: names(track.artistAliases),
     durationMs: track.durationMs,
@@ -240,6 +276,7 @@ function trackRequest(manifest: ReleaseManifest, track: ReleaseManifestTrack) {
       .map(readRecordingMbid)
       .filter(Boolean),
     title: titleFacts(track.title),
+    titles: [track.title, ...titleAliases].map(titleFacts),
   };
 }
 
@@ -250,6 +287,7 @@ const preparedRequests = new WeakMap<ReleaseManifest, PreparedManifest>();
 function preparedRequest(manifest: ReleaseManifest) {
   let prepared = preparedRequests.get(manifest);
   if (!prepared) {
+    const performers = performerNames(manifest);
     prepared = {
       label: prepareVariantRequest({
         albumName: manifest.title,
@@ -258,6 +296,11 @@ function preparedRequest(manifest: ReleaseManifest) {
         releaseTracks: manifest.tracks,
       }),
       tracks: manifest.tracks.map((track) => trackRequest(manifest, track)),
+      performers,
+      performerWords: performers.map(normalizeMatchText).filter(Boolean),
+      performerKeys: requestedArtistKeys(performers),
+      releaseNames: releaseNames(manifest),
+      ordered: manifest.tracks.every((track) => Number(track.trackNumber) > 0),
     };
     preparedRequests.set(manifest, prepared);
   }
@@ -456,14 +499,17 @@ function judgePair(
   file: ReleaseListingFile,
   fileIndex: number,
 ): PairEdge {
-  const { listing, policy, labelArtists, artistVouched, ordered, fileTitles, labels } = context;
+  const { policy, artistVouched, ordered, fileTitles, fileCandidates, labels } = context;
   const { track } = entry;
   const fileTitle = fileTitles[fileIndex] ?? titleFacts(file.title);
-  const titled = readsAsTitle(entry.title, fileTitle);
+  const titled = entry.titles.some((title) => readsAsTitle(title, fileTitle));
   const sameRecording = matchesRecordingIdList(file.recordingMbid, entry.recordingIds);
   const sameIsrc = matchesRecordingIdList(file.isrcRecordingMbid, entry.recordingIds);
-  const similarTitle =
-    titled && keySimilarity(entry.title.key, fileTitle.key) >= policy.minTitleSimilarity;
+  const similarTitle = entry.titles.some(
+    (title) =>
+      readsAsTitle(title, fileTitle) &&
+      keySimilarity(title.key, fileTitle.key) >= policy.minTitleSimilarity,
+  );
   if (titled && !similarTitle && !sameRecording && !sameIsrc) {
     return buildBlockedPairEdge(fileIndex, trackIndex, ["title"], false, null);
   }
@@ -477,7 +523,8 @@ function judgePair(
       position,
     );
   }
-  const candidate = fileCandidate(listing, file, labelArtists);
+  const candidate =
+    fileCandidates[fileIndex] ?? fileCandidate(context.listing, file, context.labelArtists);
   const comparison = compareRecording(
     entry.request,
     titled ? candidate : { ...candidate, title: null, versionTitle: file.title },
@@ -524,9 +571,8 @@ function variantMarkers(edges: PairEdge[]) {
 
 function labelRejection(
   manifest: ReleaseManifest,
-  prepared: VariantPrep,
+  prepared: PreparedManifest,
   listing: JudgedListing,
-  performers: string[],
   policy: Policy,
 ) {
   const product = listing.albumLabel
@@ -535,12 +581,15 @@ function labelRejection(
       })
     : null;
   if (product) return { reason: "other-product", markers: [product] };
-  if (artistConflict(listing.artistLabel, performers, policy))
+  if (artistConflict(listing.artistLabel, prepared, policy)) {
     return { reason: "artist-conflict", markers: [] };
-  const variants = labelVariants(prepared, listing);
-  if (variants.length) return { reason: "unrequested-variant", markers: variants };
+  }
+  const variants = labelVariants(prepared.label, listing);
+  if (variants.length) {
+    return { reason: "unrequested-variant", markers: variants };
+  }
   const albums = [listing.albumLabel, ...listing.files.map((file) => file.album)].filter(Boolean);
-  if ([...new Set(albums)].some((album) => albumConflict(album, manifest, performers, policy))) {
+  if ([...new Set(albums)].some((album) => albumConflict(album, prepared, policy))) {
     return { reason: "album-conflict", markers: [] };
   }
   return null;
@@ -578,23 +627,25 @@ function classifyUnassignedReleaseFiles(params: {
 }
 
 function buildReleaseJudgeContext(
-  manifest: ReleaseManifest,
+  prepared: PreparedManifest,
   listing: ReleaseListing,
-  performers: string[],
   policy: Policy,
 ): JudgeContext {
   const files = listing.files || [];
+  const judgedListing: JudgedListing = { ...listing, files };
   const artistVouched =
     Boolean(listing.artistLabel) &&
     !isVariousArtistsCredit(listing.artistLabel) &&
-    namesArtist(listing.artistLabel, performers, policy.minArtistSimilarity);
+    namesArtist(listing.artistLabel, prepared, policy.minArtistSimilarity);
+  const labelArtists = artistVouched ? [listing.artistLabel] : [];
   return {
-    listing: { ...listing, files },
+    listing: judgedListing,
     policy,
-    labelArtists: artistVouched ? [listing.artistLabel] : [],
+    labelArtists,
     artistVouched,
-    ordered: manifest.tracks.every((track) => Number(track.trackNumber) > 0),
+    ordered: prepared.ordered,
     fileTitles: files.map((file) => titleFacts(file.title)),
+    fileCandidates: files.map((file) => fileCandidate(judgedListing, file, labelArtists)),
     labels: new Map(),
   };
 }
@@ -625,20 +676,11 @@ function buildAssignedTrackMappings(
   return { fileForTrack, copiesForTrack, fit };
 }
 
-// Judges whether a listing holds the requested release: every track of the
-// complete tracklist at its own place. A file left over that is not another
-// copy of a track, such as a deluxe edition's bonus song, is never taken. A
-// file the quality profile would refuse still counts, so a listing must
-// include every audio file.
-export function judgeRelease(
-  manifest: ReleaseManifest,
-  listing: ReleaseListing,
-  policy: Policy = MATCH_POLICY,
+function buildEligibleEdges(
+  prepared: PreparedManifest,
+  context: JudgeContext,
+  files: ReleaseListingFile[],
 ) {
-  const performers = performerNames(manifest);
-  const prepared = preparedRequest(manifest);
-  const context = buildReleaseJudgeContext(manifest, listing, performers, policy);
-  const { files } = context.listing;
   const judged = prepared.tracks.map((entry, trackIndex) =>
     files.map((file, fileIndex) => judgePair(context, entry, trackIndex, file, fileIndex)),
   );
@@ -647,9 +689,40 @@ export function judgeRelease(
       .filter((edge) => edge.eligible)
       .sort((left, right) => right.score - left.score || left.fileIndex - right.fileIndex),
   );
-  const assignment = pairTracksWithFiles(edges, files.length);
+  return { judged, edges };
+}
+
+function resolveRejectionReason(
+  label: ReturnType<typeof labelRejection>,
+  implausible: boolean,
+  markers: string[],
+) {
+  if (label) return label.reason;
+  if (implausible) return "implausible-file";
+  return markers.length ? "unrequested-variant" : "missing-tracks";
+}
+
+function prepareListing(manifest: ReleaseManifest, listing: ReleaseListing, policy: Policy) {
+  const prepared = preparedRequest(manifest);
+  const files = listing.files ?? [];
+  const label = labelRejection(manifest, prepared, { ...listing, files }, policy);
+  return {
+    label,
+    policy,
+    match: () =>
+      buildEligibleEdges(prepared, buildReleaseJudgeContext(prepared, listing, policy), files),
+    fileCount: files.length,
+  };
+}
+
+function releaseVerdict(
+  { label, policy, fileCount }: ReturnType<typeof prepareListing>,
+  { judged, edges }: ReturnType<typeof buildEligibleEdges>,
+) {
+  const implausible = hasMultipleImplausibleFiles(edges);
+  const assignment = pairTracksWithFiles(edges, fileCount);
   const { fileForTrack, copiesForTrack, fit } = buildAssignedTrackMappings(
-    manifest.tracks.length,
+    edges.length,
     assignment.pairs,
   );
   const missing = assignment.unassignedTrackIndexes;
@@ -662,8 +735,6 @@ export function judgeRelease(
     policy,
   });
 
-  const label = labelRejection(manifest, prepared.label, context.listing, performers, policy);
-  const implausible = hasMultipleImplausibleFiles(edges);
   const unplaced = judged.filter((_, trackIndex) => missing.includes(trackIndex)).flat();
   const markers = [...new Set([...(label?.markers || []), ...variantMarkers(unplaced)])];
   if (!label && !implausible && missing.length === 0) {
@@ -676,13 +747,9 @@ export function judgeRelease(
       policyVersion: policy.version,
     };
   }
-  const reason =
-    label?.reason ||
-    (implausible ? "implausible-file" : null) ||
-    (markers.length ? "unrequested-variant" : "missing-tracks");
   return {
     kind: "rejected" as const,
-    reason,
+    reason: resolveRejectionReason(label, implausible, markers),
     missing,
     extras,
     fileForTrack,
@@ -694,6 +761,33 @@ export function judgeRelease(
   };
 }
 
+// Judges whether a listing holds the requested release: every track of the
+// complete tracklist at its own place. A file left over that is not another
+// copy of a track, such as a deluxe edition's bonus song, is never taken. A
+// file the quality profile would refuse still counts, so a listing must
+// include every audio file.
+export function judgeRelease(
+  manifest: ReleaseManifest,
+  listing: ReleaseListing,
+  policy: Policy = MATCH_POLICY,
+) {
+  const prepared = prepareListing(manifest, listing, policy);
+  return releaseVerdict(prepared, prepared.match());
+}
+
+export function judgeReleaseExact(
+  manifest: ReleaseManifest,
+  listing: ReleaseListing,
+  policy: Policy = MATCH_POLICY,
+) {
+  const prepared = prepareListing(manifest, listing, policy);
+  if (prepared.label) return null;
+  const matches = prepared.match();
+  if (matches.edges.some((row) => !row.length)) return null;
+  const verdict = releaseVerdict(prepared, matches);
+  return verdict.kind === "exact" ? verdict : null;
+}
+
 // For a track search after the release search: the listing holds the
 // requested place on this release, whole or with only other tracks absent or
 // unverified.
@@ -703,7 +797,13 @@ export function releaseHolds(
   index: number,
   policy: Policy = MATCH_POLICY,
 ) {
-  const verdict = judgeRelease(manifest, listing, policy);
-  if (verdict.kind !== "exact" && verdict.reason !== "missing-tracks") return false;
-  return verdict.fileForTrack[index] != null;
+  const prepared = prepareListing(manifest, listing, policy);
+  if (prepared.label) return false;
+  const matches = prepared.match();
+  if (!matches.edges[index]?.length) return false;
+  const verdict = releaseVerdict(prepared, matches);
+  return (
+    verdict.fileForTrack[index] != null &&
+    (verdict.kind === "exact" || verdict.reason === "missing-tracks")
+  );
 }

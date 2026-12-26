@@ -1,10 +1,16 @@
 import path from "path";
 import fs from "node:fs/promises";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
-import { downloadTracker, type DownloadJob, type DownloadTrackInput } from "./downloadTracker.ts";
+import {
+  MISSING_JOB_STATUSES,
+  downloadTracker,
+  isMissingJobStatus,
+  type DownloadJob,
+  type DownloadTrackInput,
+} from "./downloadTracker.ts";
 import { playlistManager } from "../playlists/playlistManager.ts";
 import { flowPlaylistConfig } from "../playlists/flowPlaylistConfig.ts";
-import type { FlowRunSpec } from "../flows/flowTrackSource.ts";
+import type { FlowRunSpec, LastRunTrack, LibraryFileLink } from "../flows/flowTrackSource.ts";
 import { db } from "../../config/db-sqlite.ts";
 import { dbOps } from "../../db/helpers/index.ts";
 import { resolveTrackSearchContext } from "./trackSearchContext.ts";
@@ -15,6 +21,7 @@ import {
 } from "../releaseResolver.ts";
 import { indexUnmonitoredJobs } from "../unmonitoredJobs.ts";
 import {
+  noPlaylistDownloadedFile,
   repairOrphanedPlaylistTrackPaths,
   repairReusableTrackLinks,
   requeueJobsUsingRemovedFolders,
@@ -40,7 +47,11 @@ import {
   getDownloadSourceNotConfiguredMessage,
   isAnyDownloadSourceConfigured,
 } from "../downloadSourceService.ts";
-import { isPipelinePayloadActive } from "./downloadCancellation.ts";
+import { prepareFastYtdlpTrackHere } from "../ytdlpPrepare.ts";
+import {
+  isPipelinePayloadActive,
+  restoreDownloadJobCancellations,
+} from "./downloadCancellation.ts";
 import { asAppError } from "../../../lib/errors.ts";
 import { getShareDownload } from "../shareLinks/downloadStore.ts";
 import { getFriendLibraryDownload } from "../friendLibraries/friendLibraryStore.ts";
@@ -49,6 +60,7 @@ import { recordTrackJobFailed, recordTrackJobRequeued } from "../aurralHistorySe
 import { recordRequestGroupDownloaded } from "../aurralHistoryRequests.ts";
 import { finalizeQualityUpgradeFailure } from "../qualityUpgradeOutcome.ts";
 import { isUnknownTitle } from "../trackMatching/titleText.ts";
+import { libraryTagsByPath } from "../libraryTrackLookup.ts";
 
 const DEFAULT_CONCURRENCY = 3;
 const SEARCH_SLOT_RECHECK_MS = 2000;
@@ -60,11 +72,18 @@ const REUSE_REPAIR_INTERVAL_MS = 30 * 60 * 1000;
 const WORKER_STOPPED_CODE = "WORKER_STOPPED";
 const PLAYLIST_MUTATION_CODE = "PLAYLIST_MUTATION_IN_PROGRESS";
 const RELEASE_WAIT_REASON = "Waiting for metadata to read the album release";
+const countSearchingPipelineJobsStmt = db.prepare<[string], { count: number }>(`
+  SELECT COUNT(*) AS count FROM jobs
+  WHERE queue = ?
+    AND state IN ('pending', 'running')
+    AND json_extract(payload, '$.phase') = 'search'
+`);
+
 // The worker hands a job to the pipeline only while fewer jobs than its
 // concurrency are searching, so a large playlist does not start every
 // provider search at once.
 function countSearchingPipelineJobs() {
-  return downloadPipelineQueue.list().filter((entry) => entry.payload?.phase === "search").length;
+  return countSearchingPipelineJobsStmt.get(downloadPipelineQueue.name)?.count ?? 0;
 }
 
 type WorkerSettings = ReturnType<DownloadWorker["getWorkerSettings"]>;
@@ -88,6 +107,24 @@ type JobMetrics = {
   cpuTotalMs: number;
   timingsMs: { completionCheck: number };
 };
+
+// Unlike linkLibraryFileToJob, this passes no quality, so the Library job's upgrade backoff stays.
+function linkLibraryTrack(track: DownloadTrackInput, file: LibraryFileLink, playlistType: string) {
+  return db.transaction(() => {
+    const id = downloadTracker.addJob(track, playlistType, { saved: true });
+    if (!id) return null;
+    downloadTracker.setDone(
+      id,
+      file.path,
+      track.albumName ?? null,
+      file.readOnly ? file.path : null,
+      {
+        reusedLibraryFile: noPlaylistDownloadedFile(file.path, id),
+      },
+    );
+    return id;
+  })();
+}
 
 export class DownloadWorker {
   declare downloadRoot: string;
@@ -145,7 +182,8 @@ export class DownloadWorker {
   }
 
   _scheduleProcessIn(delayMs = JOB_COOLDOWN_MS) {
-    const waitMs = Math.max(250, Math.floor(Number(delayMs) || JOB_COOLDOWN_MS));
+    const parsed = Number(delayMs);
+    const waitMs = Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : JOB_COOLDOWN_MS;
     if (!this.running || this.processTimer) return;
     this.processTimer = setTimeout(() => {
       this.processTimer = null;
@@ -153,7 +191,7 @@ export class DownloadWorker {
     }, waitMs);
   }
 
-  wake(delayMs = 0) {
+  wake(delayMs = JOB_COOLDOWN_MS) {
     if (!this.running) return;
     if (this.processTimer) {
       clearTimeout(this.processTimer);
@@ -360,7 +398,13 @@ export class DownloadWorker {
     return normalized;
   }
 
-  async prepareFlowRunPlan(flow: FlowRunSpec, options: { size?: number } = {}) {
+  async prepareFlowRunPlan(
+    flow: FlowRunSpec,
+    options: {
+      size?: number;
+      lastRunArtists?: LastRunTrack[];
+    } = {},
+  ) {
     const sizeOverride =
       Number.isFinite(Number(options.size)) && Number(options.size) > 0
         ? Math.round(Number(options.size))
@@ -373,7 +417,10 @@ export class DownloadWorker {
       dbOps.invalidateSettingsCache();
       reloadDiscoveryPersistedCache();
     }
-    return flowTrackSource.buildFlowRunPlan(sizeOverride ? { ...flow, size: sizeOverride } : flow);
+    return flowTrackSource.buildFlowRunPlan(
+      sizeOverride ? { ...flow, size: sizeOverride } : flow,
+      options.lastRunArtists,
+    );
   }
 
   async seedFlowRun(
@@ -381,7 +428,7 @@ export class DownloadWorker {
     flow: FlowRunSpec,
     options: {
       size?: number;
-      plan?: { primaryTracks: DownloadTrackInput[] } | null;
+      plan?: { primaryTracks: (DownloadTrackInput & { libraryFile?: LibraryFileLink })[] } | null;
       saved?: boolean;
     } = {},
   ) {
@@ -391,9 +438,29 @@ export class DownloadWorker {
     }
     const plan = options.plan || (await this.prepareFlowRunPlan(flow, options));
     const primaryTracks = Array.isArray(plan.primaryTracks) ? plan.primaryTracks : [];
-    const jobIds = downloadTracker.addJobs(primaryTracks, key, { saved: options.saved });
+    const linkable = libraryTagsByPath(primaryTracks.map((track) => track.libraryFile?.path));
+    const jobIds: string[] = [];
+    let downloads: DownloadTrackInput[] = [];
+    const queueDownloads = () => {
+      if (downloads.length)
+        jobIds.push(...downloadTracker.addJobs(downloads, key, { saved: options.saved }));
+      downloads = [];
+    };
+    for (const track of primaryTracks) {
+      if (!track.libraryFile) {
+        downloads.push(track);
+        continue;
+      }
+      queueDownloads();
+      const id = linkable.has(track.libraryFile.path)
+        ? linkLibraryTrack(track, track.libraryFile, key)
+        : null;
+      if (id) jobIds.push(id);
+    }
+    queueDownloads();
+    const tracksQueued = primaryTracks.filter((track) => !track.libraryFile).length;
     flowPlaylistConfig.markLastRunAt(key);
-    return { tracksQueued: primaryTracks.length, jobIds };
+    return { tracksQueued, jobIds };
   }
 
   _hasStartableWork() {
@@ -418,17 +485,32 @@ export class DownloadWorker {
 
   async researchMissingTracks(playlistTypes: string[]) {
     const wanted = new Set(playlistTypes);
-    const failed = downloadTracker
-      .getByStatus("failed")
-      .filter((job) => wanted.has(job.playlistType));
-    const isUnmonitored = indexUnmonitoredJobs(failed);
-    const missing = failed.filter((job) => !isUnmonitored(job));
+    const missing = downloadTracker
+      .getByStatus(...MISSING_JOB_STATUSES)
+      .filter(
+        (job) =>
+          wanted.has(job.playlistType) &&
+          !job.upgradeForJobId &&
+          !(job.status === "cancelled" && job.requestGroupId),
+      );
+    const isUnmonitored = indexUnmonitoredJobs(missing);
+    const monitored = missing.filter((job) => !isUnmonitored(job));
     const requeueBatch = db.transaction((batch: DownloadJob[]) => {
       let count = 0;
       for (const { id } of batch) {
         const job = downloadTracker.getJob(id);
-        if (job?.status !== "failed" || !wanted.has(job.playlistType) || isUnmonitored(job))
+        if (
+          !job ||
+          !isMissingJobStatus(job.status) ||
+          job.upgradeForJobId ||
+          !wanted.has(job.playlistType) ||
+          isUnmonitored(job)
+        )
           continue;
+        if (job.status === "cancelled") {
+          if (job.requestGroupId) continue;
+          restoreDownloadJobCancellations([job.id]);
+        }
         const priorError = String(job.error || "").trim();
         const reason = ["Manual re-search", priorError].filter(Boolean).join(" • ");
         if (!downloadTracker.setPending(job.id, reason, { asRetryCycle: true })) continue;
@@ -438,10 +520,10 @@ export class DownloadWorker {
       return count;
     });
     let requeued = 0;
-    for (let index = 0; index < missing.length; index += RESEARCH_BATCH_SIZE) {
+    for (let index = 0; index < monitored.length; index += RESEARCH_BATCH_SIZE) {
       if (index > 0) await yieldToEventLoop();
       try {
-        requeued += requeueBatch(missing.slice(index, index + RESEARCH_BATCH_SIZE));
+        requeued += requeueBatch(monitored.slice(index, index + RESEARCH_BATCH_SIZE));
       } catch (error) {
         downloadTracker.reconcileCommittedJobs();
         throw error;
@@ -575,7 +657,7 @@ export class DownloadWorker {
               this.currentJob = null;
             }
             this._maybeStopWhenIdle();
-            this.wake(0);
+            this.wake(JOB_COOLDOWN_MS);
           });
         this.activeJobs.set(job.id, {
           playlistType: job.playlistType,
@@ -585,7 +667,7 @@ export class DownloadWorker {
     };
 
     this.processLoop();
-    this.scheduleReuseLinkRepair(true);
+    this.scheduleReuseLinkRepair(false);
   }
 
   _requestStop() {
@@ -647,6 +729,30 @@ export class DownloadWorker {
       cpuTotalMs: Math.round((cpuDelta.user + cpuDelta.system) / 1000),
       timingsMs: { completionCheck: Math.round(completionCheckMs) },
     };
+  }
+
+  _prefetchForFastYtdlp(job: DownloadJob) {
+    if (
+      process.env.NODE_ENV === "test" ||
+      job.cause?.kind !== "request" ||
+      job.requestKind !== "track"
+    ) {
+      return;
+    }
+    void prepareFastYtdlpTrackHere(
+      {
+        artistName: job.artistName,
+        trackName: job.trackName,
+        albumName: job.albumName,
+        albumMbid: job.albumMbid,
+        artistMbid: job.artistMbid,
+        trackMbid: job.trackMbid,
+        releaseMbid: job.releaseMbid,
+        durationMs: job.durationMs,
+        artistAliases: job.artistAliases,
+      },
+      { bypassBusyCheck: true },
+    ).catch(() => undefined);
   }
 
   async _tryHandleShortcutJob(job: DownloadJob, runGeneration: number): Promise<boolean> {
@@ -721,6 +827,7 @@ export class DownloadWorker {
 
     try {
       if (await this._tryHandleShortcutJob(job, runGeneration)) return;
+      this._prefetchForFastYtdlp(job);
       const { metadataUnreachable, ...resolvedTrack } = await resolveTrackSearchContext(job);
       this._assertJobCanContinue(job, runGeneration);
       // A quick search needs no release, so a track that starts with one
@@ -875,7 +982,7 @@ export class DownloadWorker {
     }
   }
 
-  getStatus() {
+  getStatus(precomputedStats?: ReturnType<typeof downloadTracker.getStats>) {
     const settings = this.getWorkerSettings();
     const completedTracks = Number(this.downloadMetrics.completedTracks || 0);
     const activeJobIds = [...this.activeJobs.keys()];
@@ -901,6 +1008,7 @@ export class DownloadWorker {
         settings,
       },
       activeJobIds,
+      precomputedStats,
     );
   }
 }
@@ -930,6 +1038,21 @@ function buildFallbackCurrentJob(job: DownloadJob | undefined): CurrentJob | nul
   };
 }
 
+function collectActiveIds(
+  status: { running: boolean; activeJobIds?: string[]; currentJob: CurrentJob | null },
+  localActiveIds: Iterable<string>,
+  downloadingJobs: DownloadJob[],
+) {
+  const activeIds = new Set<string>(localActiveIds);
+  for (const job of downloadingJobs) activeIds.add(job.id);
+  for (const id of collectRunningStatusCandidateIds(status)) {
+    if (activeIds.has(id)) continue;
+    const stored = downloadTracker.getJob(id);
+    if (!stored || stored.status === "pending") activeIds.add(id);
+  }
+  return activeIds;
+}
+
 function mergeActiveDownloadStatus<
   T extends {
     running: boolean;
@@ -938,17 +1061,15 @@ function mergeActiveDownloadStatus<
     activeJobIds?: string[];
     currentJob: CurrentJob | null;
   },
->(status: T, localActiveIds: Iterable<string> = []) {
-  const stats = downloadTracker.getStats();
+>(
+  status: T,
+  localActiveIds: Iterable<string> = [],
+  precomputedStats?: ReturnType<typeof downloadTracker.getStats>,
+) {
+  const stats = precomputedStats ?? downloadTracker.getStats();
   const downloadingJobs =
     Number(stats.downloading || 0) > 0 ? downloadTracker.getByStatus("downloading") : [];
-  const activeIds = new Set<string>(localActiveIds);
-  for (const job of downloadingJobs) activeIds.add(job.id);
-  for (const id of collectRunningStatusCandidateIds(status)) {
-    if (activeIds.has(id)) continue;
-    const stored = downloadTracker.getJob(id);
-    if (!stored || stored.status === "pending") activeIds.add(id);
-  }
+  const activeIds = collectActiveIds(status, localActiveIds, downloadingJobs);
   const activeCount = activeIds.size;
   const preservedCurrent =
     status.currentJob && activeIds.has(status.currentJob.id) ? status.currentJob : null;
@@ -985,7 +1106,7 @@ function createRemoteDownloadWorker() {
     get running() {
       return getDownloadOwnerStatus()?.running === true;
     },
-    getStatus() {
+    getStatus(precomputedStats?: ReturnType<typeof downloadTracker.getStats>) {
       return mergeActiveDownloadStatus(
         getDownloadOwnerStatus() || {
           running: false,
@@ -995,6 +1116,8 @@ function createRemoteDownloadWorker() {
           currentJob: null,
           settings: reader.getWorkerSettings(),
         },
+        [],
+        precomputedStats,
       );
     },
     getWorkerSettings: (...args: Parameters<DownloadWorker["getWorkerSettings"]>) =>
@@ -1041,7 +1164,7 @@ export async function startWorkerIfPending() {
   const pending = downloadTracker.getNextPending();
   if (!pending) return;
   if (downloadWorker.running) {
-    downloadWorker.wake();
+    downloadWorker.wake(0);
     return;
   }
   await downloadWorker.start();

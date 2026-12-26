@@ -1,3 +1,5 @@
+import { CATALOG_PREVIEW_PREFIX } from "../../../lib/deezerPreview.ts";
+import { createSmartRepeat, type SmartRepeatView } from "./smartRepeat/player.ts";
 import { createPlayTracker } from "./playTracker.ts";
 import { API_BASE_URL } from "./api/core.ts";
 
@@ -5,6 +7,7 @@ type AudioSnapshot = {
   isLoading: boolean;
   isPlaying: boolean;
   isStarting: boolean;
+  smartRepeat: SmartRepeatView | null;
   duration: number;
 };
 
@@ -16,6 +19,7 @@ export type AudioOutputEngineSnapshot = {
 };
 
 type OutputCapableAudio = HTMLAudioElement & {
+  mozCaptureStream?: () => MediaStream;
   sinkId?: string;
   setSinkId?: (sinkId: string) => Promise<void>;
   webkitShowPlaybackTargetPicker?: () => void;
@@ -36,8 +40,36 @@ type AudioHandlers = {
 
 export type AudioPlayAttemptResult = "playing" | "blocked" | "failed" | "paused";
 
-type AudioEntry = {
+type AudioSources = {
   src: string;
+  isPreview?: boolean;
+  fullPreviewSrc?: string;
+  fallbackClipSrc?: string;
+  findClip?: () => Promise<string | null>;
+};
+
+function playbackSources(options: AudioSources) {
+  const { src, isPreview, fullPreviewSrc, fallbackClipSrc, findClip } = options;
+  const fallbackSources: string[] = [];
+  if (fullPreviewSrc) fallbackSources.push(src);
+  if (fallbackClipSrc) fallbackSources.push(fallbackClipSrc);
+  return {
+    src: fullPreviewSrc ?? src,
+    fallbackSources,
+    findClip,
+    catalogClip: src.startsWith(CATALOG_PREVIEW_PREFIX),
+    clip: Boolean(isPreview && !fullPreviewSrc && (fallbackClipSrc || findClip)),
+  };
+}
+
+type AudioEntry = {
+  fallbackSources: string[];
+  findClip?: () => Promise<string | null>;
+  finding?: boolean;
+  catalogClip: boolean;
+  clip: boolean;
+  src: string;
+  duration: number;
   wantsPlay: boolean;
   startAt: number;
   loaded: boolean;
@@ -64,12 +96,16 @@ const IDLE_SNAPSHOT: AudioSnapshot = {
   isLoading: false,
   isPlaying: false,
   isStarting: false,
+  smartRepeat: null,
   duration: 0,
 };
 
 const LEVELING_TARGET_LUFS = -14;
 const LOUDNESS_HEADER = "X-Aurral-Loudness";
 const HAVE_METADATA = 1;
+const PREVIEW_START_SECONDS = 5;
+const CATALOG_CLIP_SECONDS = 30;
+const CLIP_START_TIMEOUT_MS = 8000;
 
 export function levelingGain(lufs: number) {
   return Math.min(1, 10 ** ((LEVELING_TARGET_LUFS - lufs) / 20));
@@ -80,7 +116,7 @@ function isOwnStream(src: string) {
     const url = new URL(src, window.location.href);
     return (
       url.origin === new URL(API_BASE_URL, window.location.href).origin &&
-      !/\/deezer\/preview(?:\/|$)/i.test(url.pathname)
+      !/\/(?:(?:deezer|catalog)\/preview|previews)(?:\/|$)/i.test(url.pathname)
     );
   } catch {
     return false;
@@ -101,6 +137,9 @@ function sameSnapshot<T extends Record<string, unknown>>(a: T, b: T) {
 
 function fetchLoudness(src: string): Loudness {
   const controller = new AbortController();
+  if (src.startsWith("blob:") || src.startsWith("data:")) {
+    return { controller, lufs: Promise.resolve(null) };
+  }
   const lufs = fetch(src, {
     method: "HEAD",
     credentials: "same-origin",
@@ -126,6 +165,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
   let preloaded: PreloadEntry | null = null;
   let volume = 1;
   let muted = false;
+  let smartRepeat = false;
   let leveling = true;
   let snapshot: AudioSnapshot = IDLE_SNAPSHOT;
   let outputSnapshot: AudioOutputEngineSnapshot = {
@@ -135,6 +175,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     airplayWireless: Boolean(outputNode.webkitCurrentPlaybackTargetIsWireless),
   };
   let playAttempt = 0;
+  let clipTimeout: ReturnType<typeof setTimeout> | undefined;
   let lastPlayPromise: Promise<AudioPlayAttemptResult> = Promise.resolve("paused");
   const listeners = new Set<() => void>();
   const seekListeners = new Set<() => void>();
@@ -152,26 +193,16 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     for (const listener of outputListeners) listener();
   };
 
-  if (typeof outputNode.webkitShowPlaybackTargetPicker === "function") {
-    node.addEventListener("webkitplaybacktargetavailabilitychanged", (event) => {
-      const availability = (event as PlaybackTargetAvailabilityEvent).availability;
-      updateOutputSnapshot({ airplayAvailable: availability === "available" });
-    });
-    node.addEventListener("webkitcurrentplaybacktargetiswirelesschanged", () => {
-      updateOutputSnapshot({
-        airplayWireless: Boolean(outputNode.webkitCurrentPlaybackTargetIsWireless),
-      });
-    });
-  }
-
   const readSnapshot = (): AudioSnapshot => {
     if (!current) return IDLE_SNAPSHOT;
-    const duration = node.duration;
+    const duration = Number.isFinite(node.duration) ? node.duration : current.duration;
     return {
       isLoading: current.loading,
       isPlaying: current.playing,
       isStarting: current.wantsPlay && !current.playing,
-      duration: Number.isFinite(duration) ? duration : 0,
+      smartRepeat: smart.view,
+      // WebKit can report the full song length for an iTunes preview.
+      duration: current.catalogClip ? Math.min(duration, CATALOG_CLIP_SECONDS) : duration,
     };
   };
 
@@ -185,7 +216,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
   const volumeFor = (entry: AudioEntry) => volume * (leveling ? (entry.gain ?? 1) : 1);
 
   const applyVolume = () => {
-    node.volume = current ? volumeFor(current) : volume;
+    smart.setVolume(current ? volumeFor(current) : volume);
   };
 
   const rememberLoudness = (src: string, loudness: Loudness) => {
@@ -213,6 +244,14 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
 
   const attemptPlay = (entry: AudioEntry): Promise<AudioPlayAttemptResult> => {
     const attempt = ++playAttempt;
+    clearTimeout(clipTimeout);
+    if (entry.clip && !entry.playing) {
+      clipTimeout = setTimeout(() => {
+        if (current === entry && attempt === playAttempt && entry.wantsPlay && !entry.playing) {
+          streamFailed(null);
+        }
+      }, CLIP_START_TIMEOUT_MS);
+    }
     let request: Promise<void>;
     try {
       request = node.play();
@@ -247,69 +286,138 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     } catch {}
   };
 
-  node.addEventListener("loadstart", () => {
-    if (!current) return;
-    current.loading = true;
+  function updateRepeat() {
+    if (current?.playing) smart.update();
+  }
+
+  function syncRepeat() {
+    smart.setEnabled(
+      smartRepeat &&
+        !outputSnapshot.airplayWireless &&
+        !outputSnapshot.sinkId &&
+        node.playbackRate === 1,
+    );
+    updateRepeat();
     emit();
-  });
-  node.addEventListener("loadedmetadata", () => {
-    if (!current) return;
-    current.loaded = true;
-    seekToStart(current);
-    emit();
-  });
-  node.addEventListener("canplay", () => {
-    if (!current) return;
-    current.loaded = true;
-    current.loading = false;
-    emit();
-  });
-  node.addEventListener("playing", () => {
-    const entry = current;
-    if (!entry) return;
-    entry.loaded = true;
-    entry.loading = false;
-    entry.playing = true;
-    if (!entry.started) {
-      entry.started = true;
-      entry.handlers?.onStart?.();
-    }
-    emit();
-  });
-  node.addEventListener("pause", () => {
-    if (!current || node.ended || !node.paused) return;
-    current.playing = false;
-    current.wantsPlay = false;
-    emit();
-  });
-  node.addEventListener("ended", () => {
+  }
+
+  function ended() {
     const entry = current;
     if (!entry) return;
     entry.playing = false;
     entry.wantsPlay = false;
     entry.handlers?.onEnd?.();
     if (current === entry) emit();
-  });
-  node.addEventListener("error", () => {
+  }
+
+  function trackTime(position: number, jumped: boolean) {
     const entry = current;
     if (!entry) return;
+    if (position >= PREVIEW_START_SECONDS) entry.fallbackSources.length = 0;
+    if (jumped) {
+      entry.tracker.seeking();
+      emitSeek();
+    }
+    if (entry.tracker.update(position, node.duration)) entry.handlers?.onPlayed?.();
+  }
+
+  function streamFailed(error: MediaError | null) {
+    clearTimeout(clipTimeout);
+    const entry = current;
+    if (!entry) return;
+    const next = entry.fallbackSources.shift();
+    if (next) {
+      entry.src = next;
+      entry.clip = true;
+      entry.startAt = 0;
+      entry.loaded = false;
+      entry.playing = false;
+      entry.loading = entry.wantsPlay;
+      if (entry.handlers) entry.handlers.onPlayed = undefined;
+      loadStream(entry);
+      return;
+    }
     entry.loading = false;
+    smart.restore(false);
     entry.playing = false;
     entry.wantsPlay = false;
+    if (entry.clip) node.pause();
     emit();
-    entry.handlers?.onLoadError?.(node.error);
-  });
-  node.addEventListener("timeupdate", () => {
-    const entry = current;
-    if (!entry) return;
-    if (node.seeking) entry.tracker.seeking();
-    else if (entry.tracker.update(node.currentTime, node.duration)) entry.handlers?.onPlayed?.();
-  });
-  node.addEventListener("seeking", () => current?.tracker.seeking());
-  for (const event of ["waiting", "seeked", "durationchange"]) {
-    node.addEventListener(event, emit);
+    entry.handlers?.onLoadError?.(error);
   }
-  node.addEventListener("seeked", emitSeek);
+
+  function bindAudio() {
+    function listen(event: string, handler: (event: Event) => void) {
+      node.addEventListener(event, handler);
+    }
+    if (typeof outputNode.webkitShowPlaybackTargetPicker === "function") {
+      listen("webkitplaybacktargetavailabilitychanged", (event) => {
+        const availability = (event as PlaybackTargetAvailabilityEvent).availability;
+        updateOutputSnapshot({ airplayAvailable: availability === "available" });
+      });
+      listen("webkitcurrentplaybacktargetiswirelesschanged", () => {
+        updateOutputSnapshot({
+          airplayWireless: Boolean(outputNode.webkitCurrentPlaybackTargetIsWireless),
+        });
+        syncRepeat();
+      });
+    }
+
+    listen("loadstart", () => {
+      if (!current) return;
+      current.loading = current.wantsPlay;
+      emit();
+    });
+    listen("loadedmetadata", () => {
+      if (!current) return;
+      current.loaded = true;
+      seekToStart(current);
+      emit();
+    });
+    listen("canplay", () => {
+      if (!current) return;
+      current.loaded = true;
+      current.loading = false;
+      emit();
+    });
+    listen("playing", () => {
+      clearTimeout(clipTimeout);
+      const entry = current;
+      if (!entry) return;
+      entry.loaded = true;
+      entry.loading = false;
+      entry.playing = true;
+      updateRepeat();
+      if (!entry.started) {
+        entry.started = true;
+        entry.handlers?.onStart?.();
+      }
+      emit();
+    });
+    listen("pause", () => {
+      if (!current || current.finding || node.ended || !node.paused || smart.active) return;
+      current.playing = false;
+      current.wantsPlay = false;
+      emit();
+    });
+    listen("ended", ended);
+    listen("error", () => streamFailed(node.error));
+    listen("timeupdate", () => {
+      if (smart.active || node.seeking) return;
+      trackTime(node.currentTime, false);
+      updateRepeat();
+    });
+    listen("seeking", () => current?.tracker.seeking());
+    for (const event of ["waiting", "seeked", "durationchange"]) {
+      listen(event, emit);
+    }
+    listen("seeked", emitSeek);
+  }
+
+  const smart = createSmartRepeat(node, emit, trackTime, ended, () => {
+    if (current?.wantsPlay) lastPlayPromise = attemptPlay(current);
+  });
+  bindAudio();
 
   const discardPreload = () => {
     if (!preloaded) return;
@@ -325,6 +433,43 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     if (current?.loudness !== loudness) current?.loudness?.controller.abort();
     return loudness;
   };
+
+  async function findStream(entry: AudioEntry, findClip: () => Promise<string | null>) {
+    const clip = await findClip();
+    if (current !== entry) return "failed";
+    entry.finding = false;
+    if (clip) {
+      entry.fallbackSources.unshift(entry.src);
+      entry.src = clip;
+    }
+    loadStream(entry);
+    return lastPlayPromise;
+  }
+
+  function loadStream(entry: AudioEntry) {
+    if (!node.isConnected) document.body.append(node);
+    const { findClip } = entry;
+    if (findClip && entry.wantsPlay) {
+      entry.findClip = undefined;
+      entry.finding = true;
+      node.removeAttribute("src");
+      // Safari only lets audio start after the search if this tap already loaded the element.
+      node.load();
+      lastPlayPromise = findStream(entry, findClip);
+      emit();
+      return;
+    }
+    node.muted = muted;
+    node.crossOrigin = isOwnStream(entry.src) ? "anonymous" : null;
+    if (entry.wantsPlay) node.src = entry.src;
+    else node.removeAttribute("src");
+    node.load();
+    applyVolume();
+    lastPlayPromise = entry.wantsPlay
+      ? attemptPlay(entry)
+      : Promise.resolve<AudioPlayAttemptResult>("paused");
+    emit();
+  }
 
   return {
     subscribe(listener: () => void) {
@@ -353,6 +498,7 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       if (typeof outputNode.setSinkId !== "function") return false;
       await outputNode.setSinkId(nextSinkId);
       updateOutputSnapshot({ sinkId: nextSinkId });
+      syncRepeat();
       return true;
     },
     showAirPlayPicker() {
@@ -361,23 +507,29 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       return true;
     },
     load(
-      options: AudioHandlers & {
-        src: string;
-        autoplay?: boolean;
-        startAt?: number;
-      },
+      options: AudioHandlers &
+        AudioSources & {
+          autoplay?: boolean;
+          duration?: number;
+          startAt?: number;
+          canTranscode?: boolean;
+        },
     ) {
-      const { src, onEnd, onStart, onPlayed, onLoadError, onPlayBlocked } = options;
+      const { onEnd, onStart, onLoadError, onPlayBlocked } = options;
+      const sources = playbackSources(options);
+      const { src } = sources;
+      const onPlayed = options.isPreview && !options.fullPreviewSrc ? undefined : options.onPlayed;
       const autoplay = options.autoplay ?? true;
       const startAt = options.startAt ?? 0;
       const loudness = takeLoudnessFor(src);
       const cachedLufs = loudnessCache.get(src);
       const entry: AudioEntry = {
-        src,
+        ...sources,
+        duration: options.duration ?? 0,
         wantsPlay: autoplay,
         startAt,
         loaded: false,
-        loading: true,
+        loading: autoplay,
         playing: false,
         started: false,
         handlers: { onEnd, onStart, onPlayed, onLoadError, onPlayBlocked },
@@ -385,18 +537,27 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
         loudness,
         tracker: createPlayTracker(),
       };
+      const canTranscode = options.canTranscode ?? false;
+      smart.setTrack(!options.isPreview && isOwnStream(src) ? src : null, canTranscode);
       current = entry;
       requestLoudness(entry);
       levelWhenKnown(entry);
-      if (!node.isConnected) document.body.append(node);
-      node.muted = muted;
-      node.src = src;
-      node.load();
-      applyVolume();
-      lastPlayPromise = autoplay
-        ? attemptPlay(entry)
-        : Promise.resolve<AudioPlayAttemptResult>("paused");
-      emit();
+      loadStream(entry);
+    },
+    setSmartRepeat(enabled: boolean) {
+      smartRepeat = enabled;
+      syncRepeat();
+    },
+    afterListening(seconds: number, callback: () => void, signal: AbortSignal) {
+      const entry = current;
+      if (!entry || signal.aborted) return;
+      const check = () => {
+        if (current !== entry || !entry.playing || entry.tracker.listened < seconds) return;
+        node.removeEventListener("timeupdate", check);
+        callback();
+      };
+      node.addEventListener("timeupdate", check, { signal });
+      check();
     },
     preload(src: string) {
       if (!src || current?.src === src || preloaded?.src === src) return;
@@ -416,6 +577,8 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       }
       current.wantsPlay = true;
       current.loading = !current.loaded;
+      if (current.finding) return emit();
+      if (!node.src) return loadStream(current);
       lastPlayPromise = attemptPlay(current);
       emit();
     },
@@ -426,12 +589,18 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       if (!current) return;
       current.wantsPlay = false;
       current.playing = false;
+      smart.restore(false);
       node.pause();
       emit();
     },
     seek(position: number) {
       if (!current || !Number.isFinite(position)) return;
       const target = Math.max(0, position);
+      if (smart.seek(target)) {
+        current.tracker.seeking();
+        emitSeek();
+        return;
+      }
       if (!current.loaded || node.readyState < HAVE_METADATA) {
         current.startAt = target;
         emitSeek();
@@ -442,13 +611,24 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
       } catch {}
       emitSeek();
     },
+    capturePlayback() {
+      if (!current || smart.active || outputSnapshot.airplayWireless) return null;
+      const capture =
+        typeof node.captureStream === "function" ? node.captureStream : outputNode.mozCaptureStream;
+      try {
+        return capture?.call(node) ?? null;
+      } catch {
+        return null;
+      }
+    },
     getPosition() {
       if (!current) return 0;
       if (!current.loaded) return current.startAt;
-      return node.currentTime || 0;
+      return smart.position ?? (node.currentTime || 0);
     },
     getBufferedEnd() {
       if (!current) return 0;
+      if (smart.active) return node.duration;
       const { buffered } = node;
       const position = node.currentTime || 0;
       for (let index = 0; index < buffered.length; index += 1) {
@@ -474,19 +654,24 @@ export function createAudioEngine(createNode: () => HTMLAudioElement = () => new
     setMuted(nextMuted: boolean) {
       muted = nextMuted;
       node.muted = nextMuted;
+      applyVolume();
     },
     setPlaybackRate(rate: number) {
       if (!Number.isFinite(rate)) return;
       const clamped = Math.max(0.5, Math.min(2, rate));
       if (node.playbackRate !== clamped) {
         node.playbackRate = clamped;
+        syncRepeat();
       }
     },
     unload() {
+      clearTimeout(clipTimeout);
+      smart.setTrack(null);
       discardPreload();
       current?.loudness?.controller.abort();
       current = null;
       node.playbackRate = 1;
+      syncRepeat();
       node.pause();
       node.removeAttribute("src");
       node.load();

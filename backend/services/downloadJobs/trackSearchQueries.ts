@@ -6,7 +6,7 @@
 // engine.
 
 import { getYear } from "../providers/metadataRanking.ts";
-import { getPathParts } from "../trackMatching/candidateNormalizer.ts";
+import { getFileExtension, getPathParts } from "../trackMatching/candidateNormalizer.ts";
 import { coreAlbumTitle } from "../trackMatching/titleText.ts";
 import { isVariousArtistsCredit } from "../../../lib/artistCredit.ts";
 
@@ -15,6 +15,8 @@ export interface TrackSearchContext {
   albumName?: string | null;
   trackName?: string | null;
   artistAliases?: string[] | null;
+  albumAliases?: string[] | null;
+  titleAliases?: string[] | null;
   compilation?: boolean;
   releaseYear?: string | number | null;
 }
@@ -49,7 +51,7 @@ export interface SoulseekFolder<Item extends SoulseekListing = SoulseekSearchIte
   directoryPath: string;
   parts: string[];
   files: Item[];
-  audioFiles?: Item[];
+  audioFiles: Item[];
 }
 
 interface SearchTier {
@@ -148,7 +150,7 @@ function buildTrackQueryVariants(trackName: string | null | undefined) {
 // Soulseek splits file paths into words at every character that is not a
 // letter or digit and matches whole words, so "Pepper's" is found as
 // "Pepper s" and never as "Peppers", and "Film: Part" never matches at all.
-export function soulseekQueryText(value: string | null | undefined) {
+function soulseekQueryText(value: string | null | undefined) {
   return String(value || "")
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .replace(/\s+/g, " ")
@@ -200,6 +202,18 @@ function sameWords(left: string, right: string | null | undefined) {
   return Boolean(left) && left.toLowerCase() === String(right || "").toLowerCase();
 }
 
+function readAlbumAliases(aliases: string[] | null | undefined, albumName: string) {
+  return uniqueQueries((aliases || []).map(stripReleaseTypeSuffix).map(soulseekQueryText)).filter(
+    (alias) => !sameWords(alias, albumName),
+  );
+}
+
+function readTitleAliases(aliases: string[] | null | undefined, trackVariants: string[]) {
+  return uniqueQueries(
+    (aliases || []).flatMap(buildTrackQueryVariants).map(soulseekQueryText),
+  ).filter((alias) => !trackVariants.some((variant) => sameWords(variant, alias)));
+}
+
 function readTrackSearchContext(context: TrackSearchContext) {
   const rawArtist = String(context.artistName || "").trim();
   const compilation = context.compilation === true || isVariousArtistsCredit(rawArtist);
@@ -212,26 +226,30 @@ function readTrackSearchContext(context: TrackSearchContext) {
     .filter((alias) => !isVariousArtistsCredit(alias))
     .map(soulseekQueryText)
     .filter((alias) => alias && !sameWords(alias, artistName));
+  const trackVariants = uniqueQueries(
+    buildTrackQueryVariants(context.trackName).map(soulseekQueryText),
+  );
+  const albumAliases = readAlbumAliases(context.albumAliases, albumName);
+  const titleAliases = readTitleAliases(context.titleAliases, trackVariants);
   return {
     artistName,
     // A compilation track's job names the track's own artist as an alias.
     trackArtist: compilation ? aliases[0] || "" : artistName,
     albumName,
+    albumAliases,
     coreAlbumName: sameWords(coreAlbum, albumName) ? "" : coreAlbum,
     albumVariant: sameWords(albumVariant, albumName) ? "" : albumVariant,
     alias: compilation ? "" : aliases.find((alias) => alias.length >= 4) || "",
     releaseYear: getYear(context.releaseYear),
     selfTitled: sameWords(artistName, albumName),
     shortAlbum: albumName.length > 0 && albumName.length < 4,
-    trackVariants: uniqueQueries(buildTrackQueryVariants(context.trackName).map(soulseekQueryText)),
+    trackVariants,
+    titleAliases,
   };
 }
 
 function joinSearchParts(...parts: Array<string | null | undefined>) {
-  return parts
-    .map((entry) => String(entry || "").trim())
-    .filter(Boolean)
-    .join(" ");
+  return uniqueQueries(parts).join(" ");
 }
 
 // "Artist Album". A self-titled album is "Artist Year" because "Weezer
@@ -244,7 +262,9 @@ function artistAlbumQuery(
   { year = true } = {},
 ) {
   if (!artistName || !ctx.albumName) return "";
-  if (ctx.selfTitled) return year ? joinSearchParts(artistName, ctx.releaseYear) : "";
+  if (ctx.selfTitled) {
+    return year ? joinSearchParts(artistName, ctx.releaseYear) : "";
+  }
   return joinSearchParts(
     artistName,
     ctx.albumName,
@@ -253,8 +273,23 @@ function artistAlbumQuery(
 }
 
 function albumAloneQueries(ctx: ResolvedSearchContext) {
-  if (!ctx.albumName || ctx.selfTitled || ctx.shortAlbum) return [];
-  return [ctx.albumName];
+  if (ctx.selfTitled) return [];
+  const base = ctx.albumName && !ctx.shortAlbum ? [ctx.albumName] : [];
+  return [...base, ...ctx.albumAliases.filter((alias) => alias.length >= 4)];
+}
+
+function alternateAlbumQueries(ctx: ResolvedSearchContext) {
+  return ctx.albumAliases.map((alias) =>
+    ctx.artistName && !sameWords(ctx.artistName, alias)
+      ? joinSearchParts(ctx.artistName, alias)
+      : alias,
+  );
+}
+
+function alternateTrackQueries(ctx: ResolvedSearchContext) {
+  return ctx.trackArtist
+    ? ctx.titleAliases.slice(0, 3).map((alias) => joinSearchParts(ctx.trackArtist, alias))
+    : [];
 }
 
 // Keeps each query once, in the first tier that asks it, and numbers the
@@ -318,9 +353,16 @@ function releaseFallbackTiers(ctx: ResolvedSearchContext) {
 export function buildAlbumSearchTiers(context: TrackSearchContext) {
   const ctx = readTrackSearchContext(context);
   return orderTiers([
-    { name: "base_album", queries: [artistAlbumQuery(ctx) || ctx.albumName] },
+    {
+      name: "base_album",
+      queries: [artistAlbumQuery(ctx) || ctx.albumName],
+    },
+    { name: "alternate_album", queries: alternateAlbumQueries(ctx) },
     ...releaseFallbackTiers(ctx),
-    { name: "artist_only", queries: [ctx.selfTitled ? ctx.artistName : ""] },
+    {
+      name: "artist_only",
+      queries: [ctx.selfTitled ? ctx.artistName : ""],
+    },
     { name: "album_only", queries: albumAloneQueries(ctx) },
   ]);
 }
@@ -347,6 +389,8 @@ export function buildTrackSearchTiers(context: TrackSearchContext) {
             ]
           : [],
     },
+    { name: "alternate_album", queries: alternateAlbumQueries(ctx) },
+    { name: "alternate_track", queries: alternateTrackQueries(ctx) },
     ...releaseFallbackTiers(ctx),
     {
       name: "wildcard_track",
@@ -355,7 +399,10 @@ export function buildTrackSearchTiers(context: TrackSearchContext) {
         wildcardArtist !== ctx.trackArtist && track ? joinSearchParts(wildcardArtist, track) : "",
       ],
     },
-    { name: "alias_track", queries: [ctx.alias && track ? joinSearchParts(ctx.alias, track) : ""] },
+    {
+      name: "alias_track",
+      queries: [ctx.alias && track ? joinSearchParts(ctx.alias, track) : ""],
+    },
     {
       name: "album_track",
       queries: [ctx.albumName && track ? joinSearchParts(ctx.albumName, track) : ""],
@@ -381,57 +428,51 @@ export function shouldTryBypassQuery(
   return !bypassQueries.has(query) || plainResultCount === 0;
 }
 
-function getDirectoryKey(item: SoulseekListing) {
-  const parts = getPathParts(item.file);
-  if (parts.length === 0) return null;
-  const directory = parts.slice(0, -1).join("/");
-  const user = String(item.user || "").trim();
-  return `${user}\0${directory}`;
+const AUDIO_EXTENSIONS = new Set([
+  ".flac",
+  ".mp3",
+  ".m4a",
+  ".ogg",
+  ".wav",
+  ".aac",
+  ".opus",
+  ".alac",
+  ".ape",
+  ".wma",
+]);
+
+export function isSoulseekAudioFile(filePath: unknown) {
+  return AUDIO_EXTENSIONS.has(getFileExtension(filePath));
 }
 
-export function isLockedSearchResult(item: SoulseekListing) {
-  return item.locked === true || item.isLocked === true;
-}
-
-// Groups raw slskd search results into per-user release folders, attaching
-// the audio files each folder holds. Folder grouping is Soulseek-specific
-// acquisition context that the shared engine never sees.
 export function groupSoulseekSearchResults<Item extends SoulseekListing>(
   results: Item[] | null | undefined,
-  options?: { isAudioFile?: (filePath: string) => boolean },
-): Array<SoulseekFolder<Item> & { audioFiles: Item[] }>;
-export function groupSoulseekSearchResults(
-  results: SoulseekSearchItem[] | null | undefined,
-  options?: { isAudioFile?: (filePath: string) => boolean },
-): Array<SoulseekFolder & { audioFiles: SoulseekSearchItem[] }>;
-export function groupSoulseekSearchResults<Item extends SoulseekListing>(
-  results: Item[] | null | undefined,
-  { isAudioFile }: { isAudioFile?: (filePath: string) => boolean } = {},
 ) {
   const groups = new Map<string, SoulseekFolder<Item>>();
-  for (const item of Array.isArray(results) ? results : []) {
-    const key = getDirectoryKey(item);
-    if (!key) continue;
-    const existing = groups.get(key) || {
-      key,
-      user: String(item.user || "").trim(),
-      directoryPath: getPathParts(item.file).slice(0, -1).join("/"),
-      parts: getPathParts(item.file),
-      files: [],
-    };
-    existing.files.push(item);
-    groups.set(key, existing);
+  for (const item of results ?? []) {
+    const parts = getPathParts(item.file);
+    if (!parts.length) continue;
+    const directoryPath = parts.slice(0, -1).join("/");
+    const user = String(item.user || "").trim();
+    const key = `${user}\0${directoryPath}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { key, user, directoryPath, parts, files: [], audioFiles: [] };
+      groups.set(key, group);
+    }
+    group.files.push(item);
+    if (item.locked !== true && item.isLocked !== true && isSoulseekAudioFile(item.file))
+      group.audioFiles.push(item);
   }
-  const grouped: Array<SoulseekFolder<Item> & { audioFiles: Item[] }> = [];
-  for (const group of groups.values()) {
-    const audioFiles = group.files.filter(
-      (item) =>
-        !isLockedSearchResult(item) && (isAudioFile ? isAudioFile(String(item.file || "")) : true),
-    );
-    if (audioFiles.length === 0) continue;
-    grouped.push({ ...group, audioFiles });
-  }
-  return grouped;
+  return [...groups.values()].filter((group) => group.audioFiles.length > 0);
+}
+
+export function compareSoulseekPeers(left: SoulseekSearchItem, right: SoulseekSearchItem) {
+  return (
+    Number(Number(right.slots) > 0) - Number(Number(left.slots) > 0) ||
+    (left.queueLength || 0) - (right.queueLength || 0) ||
+    (right.speed || 0) - (left.speed || 0)
+  );
 }
 
 function matchAttemptKey<T extends { raw?: { user?: unknown; file?: unknown } | null }>(match: T) {

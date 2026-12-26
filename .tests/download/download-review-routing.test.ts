@@ -6,7 +6,7 @@ import path from "node:path";
 import { watch } from "node:fs";
 import { access, mkdir, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
-import { parseFile } from "music-metadata";
+import { parseFile, updateFile } from "music-metadata/node";
 
 import {
   setupIsolatedBackend,
@@ -15,6 +15,7 @@ import {
   resetDatabase,
 } from "../helpers/backendTestHarness.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
+import { writeAudioFixture } from "../helpers/flacFixture.ts";
 
 type SourcePayload = import("../../backend/services/download/sourcePipeline.ts").SourcePayload;
 type PipelinePayload = import("../../backend/services/downloadPipeline.ts").PipelinePayload;
@@ -22,8 +23,7 @@ type PipelinePayload = import("../../backend/services/downloadPipeline.ts").Pipe
 const [
   isolatedState,
   { downloadTracker },
-  { buildResolvedJobTrack },
-  { ytdlpSource, isYtdlpLiveResult, hasEnoughCandidates },
+  { ytdlpSource, isYtdlpLiveResult },
   { usenetSource, downloadedAudioFiles },
   { deemixSource },
   { dbOps, userOps },
@@ -36,12 +36,11 @@ const [
   { getDownloadClient },
   { getScheduledLibraryScanJobId, scanRegistrySchema },
   { libraryScanQueue },
-  { processSourcePipelinePayload },
+  { processSourcePipelinePayload, resolveTrack },
   { youtubeSongSearch },
 ] = await setupIsolatedBackend(
   "download-review-routing",
   () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
-  () => import("../../backend/services/downloadUtils.ts"),
   () => import("../../backend/services/ytdlpSource.ts"),
   () => import("../../backend/services/usenetSource.ts"),
   () => import("../../backend/services/deemixSource.ts"),
@@ -72,24 +71,29 @@ test("yt-dlp keeps ordinary not-live results and excludes live statuses", () => 
   assert.equal(isYtdlpLiveResult({ liveStatus: "is_upcoming" }), true);
 });
 
-test("yt-dlp live results cannot satisfy the search early-exit check", () => {
-  const request = buildResolvedJobTrack({
-    artistName: "Artist Name",
-    trackName: "Correct Track",
-    durationMs: 1000,
+test("yt-dlp keeps searching for a recording when only a livestream matches", async () => {
+  const jobId = createTrackedJob(
+    downloadTracker,
+    { artistName: "Artist Name", trackName: "Correct Track", durationMs: 200000 },
+    "library",
+  );
+  const track = resolveTrack({}, trackedJob(downloadTracker, jobId));
+  const recording = ytdlpResult({
+    id: "recording",
+    title: "Artist Name - Correct Track",
+    channel: "Artist Name - Topic",
+    durationSec: 200,
   });
-  assert.equal(
-    hasEnoughCandidates(
-      [
-        ytdlpResult({
-          id: "live-video",
-          title: "Artist Name - Correct Track",
-          liveStatus: "is_live",
-        }),
-      ],
-      request,
-    ),
-    false,
+  vi.spyOn(youtubeSongSearch, "search").mockResolvedValue([]);
+  vi.spyOn(getDownloadClient("ytdlp"), "search").mockImplementation(async (query) =>
+    query === "Correct Track Artist Name"
+      ? [recording]
+      : [{ ...recording, id: "live-video", liveStatus: "is_live" }],
+  );
+  const results = await ytdlpSource.tracks.search(track, { denied: new Set(), upgrade: null });
+  assert.deepEqual(
+    results.map((result) => result.id),
+    ["recording"],
   );
 });
 
@@ -235,41 +239,33 @@ test("pipeline completion queues only committed files and settling does not expa
   assert.equal(registry.includeReadOnly, false);
 });
 
-async function writeOneSecondMp3(
+test("a finished download has its loudness measured before anyone plays it", async () => {
+  const filePath = await writeAudioFixture(
+    path.join(process.env.DOWNLOAD_FOLDER!, "Loudness Artist", "Track.flac"),
+  );
+  const jobId = createTrackedJob(
+    downloadTracker,
+    { artistName: "Loudness Artist", trackName: "Track" },
+    "library",
+  );
+  await finalizePipelineJobSuccess({
+    downloadTracker,
+    job: trackedJob(downloadTracker, jobId),
+    committedFinalPath: filePath,
+  });
+  await vi.waitFor(() =>
+    assert.ok(db.prepare("SELECT 1 FROM audio_loudness WHERE path = ?").get(filePath)),
+  );
+});
+
+const writeOneSecondMp3 = (
   filePath: string,
   {
     title = "Correct Track",
     artist = "Artist Name",
     seconds = 1,
   }: { title?: string; artist?: string; seconds?: number } = {},
-) {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  const generated = spawnSync(
-    "ffmpeg",
-    [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      "-f",
-      "lavfi",
-      "-i",
-      "anullsrc",
-      "-t",
-      String(seconds),
-      "-c:a",
-      "libmp3lame",
-      "-b:a",
-      "128k",
-      "-metadata",
-      `title=${title}`,
-      "-metadata",
-      `artist=${artist}`,
-      filePath,
-    ],
-    { encoding: "utf8" },
-  );
-  assert.equal(generated.status, 0, generated.stderr);
-}
+) => writeAudioFixture(filePath, { codec: "mp3", seconds, tags: { title, artist } });
 
 function addDurationMismatchJob(playlistId: string) {
   const jobId = createTrackedJob(
@@ -546,26 +542,11 @@ test("Usenet tries its other releases before sending a file to review", async ()
 test("an automatic Usenet upgrade drops a file it cannot verify and keeps the Library copy", async () => {
   const completedDir = path.join(process.env.DOWNLOAD_FOLDER!, "usenet-upgrade-complete");
   const candidatePath = path.join(completedDir, "release", "01 Correct Track.flac");
-  await mkdir(path.dirname(candidatePath), { recursive: true });
-  const generated = spawnSync("ffmpeg", [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-f",
-    "lavfi",
-    "-i",
-    "anullsrc=r=44100:cl=stereo",
-    "-t",
-    "1",
-    "-c:a",
-    "flac",
-    "-metadata",
-    "title=Correct Track",
-    "-metadata",
-    "artist=Artist Name",
-    candidatePath,
-  ]);
-  assert.equal(generated.status, 0);
+  await writeAudioFixture(candidatePath, {
+    input: "anullsrc=r=44100:cl=stereo",
+    seconds: 1,
+    tags: { title: "Correct Track", artist: "Artist Name" },
+  });
   const originalPath = path.join(process.env.DOWNLOAD_FOLDER!, "upgrade-original.mp3");
   await writeOneSecondMp3(originalPath);
   finishedNzbs({ 1: path.dirname(candidatePath) });
@@ -700,6 +681,188 @@ test("deemix drops its queue entry once a track it finished goes to review", asy
     assert.equal(step, null);
     await assertReviewable(jobId, "deemix");
     assert.deepEqual(removed, ["track_1_1"]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a deemix track from another album keeps the tags of the album it came from", async (t) => {
+  useOnlySources(t, "deemix");
+  const filePath = path.join(process.env.DOWNLOAD_FOLDER!, "deemix-other-album", "delivered.mp3");
+  await writeOneSecondMp3(filePath);
+  await updateFile(filePath, {
+    album: "Delivered Album",
+    albumArtist: "Various Artists",
+    compilation: true,
+    date: "2020",
+    trackNumber: 8,
+    trackTotal: 12,
+  });
+  const track = {
+    id: 42,
+    title: "Correct Track",
+    readable: true,
+    duration: 1,
+    link: "https://www.deezer.com/track/42",
+    artist: { name: "Artist Name" },
+    album: { id: 7, title: "Delivered Album" },
+  };
+  let queued = false;
+  const server = await createMockHttpServer((req, res) => {
+    req.resume();
+    const { pathname } = new URL(req.url!, "http://deemix.test");
+    if (pathname === "/api/addToQueue") queued = true;
+    const body =
+      pathname === "/api/connect"
+        ? { autologin: false, deezerAvailable: "yes" }
+        : pathname === "/api/search"
+          ? { data: [track], total: 1 }
+          : pathname === "/api/getQueue"
+            ? {
+                queue: queued
+                  ? { track_42_1: { status: "completed", files: [{ path: filePath }] } }
+                  : {},
+              }
+            : { result: true };
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(body));
+  });
+  try {
+    dbOps.updateSettings({
+      integrations: { deemix: { enabled: true, url: server.url, bitrate: 1 } },
+    });
+    const trackMbid = "5d7d5e5b-3e0a-4b83-9a43-6b2fa2a1d6a1";
+    const jobId = createTrackedJob(
+      downloadTracker,
+      {
+        artistName: "Artist Name",
+        trackName: "Correct Track",
+        albumName: "Requested Album",
+        releaseYear: "2024",
+        trackNumber: 3,
+        durationMs: 1000,
+        trackMbid,
+      },
+      "library",
+    );
+    downloadTracker.setDownloading(jobId);
+    let step: Awaited<ReturnType<typeof processPipelinePayload>> = {
+      phase: "search",
+      source: "deemix",
+      jobId,
+      destination: "Artist Name/Requested Album",
+    };
+    for (let i = 0; step && isStepFrom(step, "deemix") && i < 12; i += 1) {
+      step = await processPipelinePayload(step);
+    }
+    const job = trackedJob(downloadTracker, jobId);
+    assert.equal(job.status, "done", String(job.error));
+    const parsed = await parseFile(job.finalPath);
+    const { common } = parsed;
+    assert.equal(common.album, "Delivered Album");
+    assert.equal(common.albumArtist, "Various Artists");
+    assert.equal(common.compilation, true);
+    assert.equal(common.trackNumber, 8);
+    assert.equal(common.trackTotal, 12);
+    assert.equal(common.year, 2020);
+    assert.equal(common.mbRecordingId, trackMbid);
+    assert.equal(job.albumName, "Requested Album");
+    const { readAurralIdentity } = await import("../../backend/services/downloadUtils.ts");
+    assert.deepEqual(readAurralIdentity(parsed)?.trackMbid, trackMbid);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a deemix track from another album keeps its tags when approved from review", async (t) => {
+  useOnlySources(t, "deemix");
+  const filePath = path.join(
+    process.env.DOWNLOAD_FOLDER!,
+    "deemix-review-other-album",
+    "delivered.mp3",
+  );
+  await writeOneSecondMp3(filePath);
+  await updateFile(filePath, {
+    album: "Delivered Album",
+    albumArtist: "Various Artists",
+    compilation: true,
+    date: "2020",
+    trackNumber: 8,
+    trackTotal: 12,
+  });
+  const removed: (string | null)[] = [];
+  const server = await createMockHttpServer((req, res) => {
+    req.resume();
+    const { pathname, searchParams } = new URL(req.url!, "http://deemix.test");
+    if (pathname === "/api/removeFromQueue") removed.push(searchParams.get("uuid"));
+    const queue = removed.length
+      ? {}
+      : { track_1_1: { status: "completed", files: [{ path: filePath }] } };
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(pathname === "/api/getQueue" ? { queue } : { result: true }));
+  });
+  try {
+    dbOps.updateSettings({
+      integrations: { deemix: { enabled: true, url: server.url, bitrate: 1 } },
+    });
+    const trackMbid = "5d7d5e5b-3e0a-4b83-9a43-6b2fa2a1d6a1";
+    const playlistId = "deemix-review-other-album";
+    const jobId = createTrackedJob(
+      downloadTracker,
+      {
+        artistName: "Artist Name",
+        trackName: "Correct Track",
+        albumName: "Requested Album",
+        releaseYear: "2024",
+        trackNumber: 3,
+        durationMs: 15000,
+        trackMbid,
+      },
+      playlistId,
+    );
+    downloadTracker.setDownloading(jobId);
+    let step: Awaited<ReturnType<typeof processPipelinePayload>> = {
+      phase: "poll",
+      source: "deemix",
+      jobId,
+      pendingId: "track_1_1",
+      destination: `${playlistId}/Artist Name/Requested Album`,
+      candidates: [
+        {
+          raw: {
+            id: "1",
+            title: "Correct Track",
+            artist: "Artist Name",
+            album: "Delivered Album",
+          },
+        },
+      ],
+      candidateIndex: 0,
+    };
+    for (let i = 0; step && isStepFrom(step, "deemix") && i < 12; i += 1) {
+      step = await processPipelinePayload(step);
+    }
+    assert.equal(step, null);
+    const blocked = trackedJob(downloadTracker, jobId);
+    assert.equal(blocked.status, "blocked");
+    assert.equal(blocked.error, "downloaded file is 14.0s shorter than the requested track");
+
+    const { approveBlockedJob } =
+      await import("../../backend/services/downloadJobs/blockedJobReview.ts");
+    assert.equal((await approveBlockedJob(jobId)).status, 200);
+    const job = trackedJob(downloadTracker, jobId);
+    assert.equal(job.status, "done");
+    const parsed = await parseFile(job.finalPath);
+    assert.equal(parsed.common.album, "Delivered Album");
+    assert.equal(parsed.common.albumArtist, "Various Artists");
+    assert.equal(parsed.common.compilation, true);
+    assert.equal(parsed.common.trackNumber, 8);
+    assert.equal(parsed.common.trackTotal, 12);
+    assert.equal(parsed.common.year, 2020);
+    assert.equal(parsed.common.mbRecordingId, trackMbid);
+    assert.equal(job.albumName, "Requested Album");
+    const { readAurralIdentity } = await import("../../backend/services/downloadUtils.ts");
+    assert.deepEqual(readAurralIdentity(parsed)?.trackMbid, trackMbid);
   } finally {
     await server.close();
   }

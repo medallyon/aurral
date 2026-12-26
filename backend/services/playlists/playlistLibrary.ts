@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import { db } from "../../config/db-sqlite.ts";
 import { asAppError } from "../../../lib/errors.ts";
-import { recordTrackJobQueued } from "../aurralHistoryService.ts";
+import { recordTrackJobQueued, type RequesterUser } from "../aurralHistoryService.ts";
 import { cancelTrackDownload, cancelTrackDownloads } from "../albumJobs.ts";
 import {
   downloadTracker,
@@ -20,6 +20,7 @@ import { removeLibraryMediaFiles } from "../libraryMediaStore.ts";
 import { removeSidecars } from "../libraryFiles/fileTransfer.ts";
 import { logger } from "../logger.ts";
 import { isDifferentSeriesInstallment, normalizeAlbumKey } from "../trackMatching/titleText.ts";
+import { MATCH_POLICY } from "../trackMatching/nativeMatcher.ts";
 import { flowPlaylistConfig, invalidateFlowPlaylistConfigCache } from "./flowPlaylistConfig.ts";
 import { pickPinnedLibraryPath, pinnedLibraryPaths } from "./libraryTrackPin.ts";
 import {
@@ -94,19 +95,41 @@ export const jobAlbumConflicts = (
   return isDifferentSeriesInstallment(job.albumName, trackAlbumName);
 };
 
+type PlaylistJobMatchFields = Pick<
+  JobSummary,
+  "artistName" | "trackName" | "albumName" | "albumMbid" | "trackMbid"
+> & { durationMs?: number | null };
+
+const playlistTrackMbid = (track: PlaylistTrackInput) =>
+  String(track.trackMbid ?? track.recordingMbid ?? track.recordingId ?? track.mbid ?? "").trim();
+
+const jobHasPlaylistTrackRecording = (job: PlaylistJobMatchFields, track: PlaylistTrackInput) => {
+  const trackMbid = playlistTrackMbid(track);
+  const jobTrackMbid = String(job.trackMbid || "").trim();
+  if (!trackMbid || !jobTrackMbid || trackMbid === jobTrackMbid) return true;
+  // A stale recording ID must not hide the job, but only the album and the
+  // length can show the two entries mean the same recording.
+  const trackAlbum = normalizeAlbumKey(track.albumName);
+  if (!trackAlbum || trackAlbum !== normalizeAlbumKey(job.albumName)) return false;
+  const trackDurationMs = Number(track.durationMs);
+  return (
+    job.durationMs != null &&
+    Number.isFinite(trackDurationMs) &&
+    trackDurationMs > 0 &&
+    Math.abs(job.durationMs - trackDurationMs) <= MATCH_POLICY.maxDurationGapMs
+  );
+};
+
 export const jobFitsPlaylistTrack = (
-  job:
-    | Pick<JobSummary, "artistName" | "trackName" | "albumName" | "albumMbid" | "trackMbid">
-    | null
-    | undefined,
+  job: PlaylistJobMatchFields | null | undefined,
   track: PlaylistTrackInput | null | undefined,
 ) => {
-  if (!job || !track || !tracksShareMembership(job, track)) return false;
-  const trackMbid = String(
-    track.trackMbid ?? track.recordingMbid ?? track.recordingId ?? track.mbid ?? "",
-  ).trim();
+  if (!job || !track || !jobHasPlaylistTrackRecording(job, track)) return false;
+  const trackMbid = playlistTrackMbid(track);
   const jobTrackMbid = String(job.trackMbid || "").trim();
-  if (trackMbid && jobTrackMbid && trackMbid !== jobTrackMbid) return false;
+  const membershipTrack =
+    trackMbid && jobTrackMbid && trackMbid !== jobTrackMbid ? { ...track, trackMbid: null } : track;
+  if (!tracksShareMembership(job, membershipTrack)) return false;
   return !jobAlbumConflicts(job, track);
 };
 
@@ -280,7 +303,6 @@ function linkTrackToJobInTransaction({
   download,
   cause,
   queued,
-  reusedJobIds,
   createdJobIds,
 }: {
   track: PlaylistTrack;
@@ -289,24 +311,21 @@ function linkTrackToJobInTransaction({
   download: boolean;
   cause: JobCause;
   queued: Set<string>;
-  reusedJobIds: string[];
   createdJobIds: string[];
-}): PlaylistTrack {
+}): { linkedTrack: PlaylistTrack; reused: boolean } {
   const referenced = resolveReferencedLibraryJob(track);
   const existing = referenced ?? bestLibraryJob(index, track);
   if (existing) {
     keepFor(existing, startedByPlaylist);
     if (download && existing !== referenced && canRequeue(existing)) queued.add(existing.id);
-    reusedJobIds.push(existing.id);
-    return { ...track, canonicalJobId: existing.id };
+    return { reused: true, linkedTrack: { ...track, canonicalJobId: existing.id } };
   }
-  const jobId = downloadTracker.addJob(track, LIBRARY, { saved: true, cause });
-  if (!jobId) return track;
-  if (startedByPlaylist) downloadTracker.setStartedByPlaylist(jobId, startedByPlaylist);
+  const jobId = downloadTracker.addJob(track, LIBRARY, { saved: true, startedByPlaylist, cause });
+  if (!jobId) return { reused: false, linkedTrack: track };
   createdJobIds.push(jobId);
   if (download) queued.add(jobId);
   indexJobSummary(index, jobId);
-  return { ...track, canonicalJobId: jobId };
+  return { reused: false, linkedTrack: { ...track, canonicalJobId: jobId } };
 }
 
 function linkSingleTrackInTransaction(params: {
@@ -318,13 +337,12 @@ function linkSingleTrackInTransaction(params: {
   download: boolean;
   cause: JobCause;
   queued: Set<string>;
-  reusedJobIds: string[];
   createdJobIds: string[];
-}): { linkedTrack: PlaylistTrack; reusedDirect: boolean } {
-  const { track, directMatch, promotedJobId, index, reusedJobIds, createdJobIds } = params;
+}): { linkedTrack: PlaylistTrack; reused: boolean } {
+  const { track, directMatch, promotedJobId, index, createdJobIds } = params;
   if (directMatch) {
     return {
-      reusedDirect: true,
+      reused: true,
       linkedTrack: {
         ...track,
         albumName: track.albumName || (!track.albumMbid ? directMatch.albumName : null) || null,
@@ -336,18 +354,21 @@ function linkSingleTrackInTransaction(params: {
   }
   if (promotedJobId) {
     createdJobIds.push(promotedJobId);
-    reusedJobIds.push(promotedJobId);
     indexJobSummary(index, promotedJobId);
-    return { reusedDirect: false, linkedTrack: { ...track, canonicalJobId: promotedJobId } };
+    return { reused: true, linkedTrack: { ...track, canonicalJobId: promotedJobId } };
   }
-  return { reusedDirect: false, linkedTrack: linkTrackToJobInTransaction(params) };
+  return linkTrackToJobInTransaction(params);
 }
 
 // Downloads start in the same transaction that saves what links them, so an
 // attempt that dies first leaves saved jobs a retry reuses.
 export async function linkTracksToLibrary(
   tracks: PlaylistTrack[],
-  { startedByPlaylist, download = true }: { startedByPlaylist: string | null; download?: boolean },
+  {
+    startedByPlaylist,
+    download,
+    requester,
+  }: { startedByPlaylist: string | null; download: boolean; requester?: RequesterUser | null },
 ) {
   const cause: JobCause = startedByPlaylist
     ? { kind: "playlist", playlistId: startedByPlaylist }
@@ -363,9 +384,9 @@ export async function linkTracksToLibrary(
   );
   const linked: PlaylistTrack[] = [];
   const queued = new Set<string>();
-  const reusedJobIds: string[] = [];
   const createdJobIds: string[] = [];
-  let reusedLibraryCount = 0;
+  let reusedCount = 0;
+  let stagedRevision: number | undefined;
   try {
     db.transaction(() => {
       for (const [i, track] of tracks.entries()) {
@@ -378,12 +399,12 @@ export async function linkTracksToLibrary(
           download,
           cause,
           queued,
-          reusedJobIds,
           createdJobIds,
         });
-        if (result.reusedDirect) reusedLibraryCount += 1;
+        if (result.reused) reusedCount += 1;
         linked.push(result.linkedTrack);
       }
+      if (queued.size > 1) stagedRevision = downloadTracker.getRevision();
     })();
   } catch (error) {
     await discardLibraryJobs(createdJobIds);
@@ -393,17 +414,30 @@ export async function linkTracksToLibrary(
   return {
     tracks: linked,
     queuedJobIds,
-    reusedJobIds,
-    reusedCount: reusedJobIds.length + reusedLibraryCount,
+    reusedCount,
     createdJobIds,
     commit<T>(save: () => T) {
       try {
+        // Read the history inputs between the two writes. Other connections can
+        // save here, and we check the jobs revision again under the write lock.
+        const fresh =
+          stagedRevision !== undefined && queuedJobIds.every((id, i) => id === createdJobIds[i])
+            ? {
+                revision: stagedRevision,
+                jobs: queuedJobIds.map((id) => downloadTracker.getJob(id)),
+              }
+            : null;
         return db.transaction(() => {
           const saved = save();
           if (saved === null) return saved;
+          if (fresh && downloadTracker.queueNewLibraryJobs(queuedJobIds, fresh.revision)) {
+            for (const job of fresh.jobs) recordTrackJobQueued(job, requester);
+            return saved;
+          }
           for (const id of queuedJobIds) {
             const job = downloadTracker.getJob(id);
-            if (job && requeue(job, cause)) recordTrackJobQueued(downloadTracker.getJob(id));
+            if (job && requeue(job, cause))
+              recordTrackJobQueued(downloadTracker.getJob(id), requester);
           }
           return saved;
         })();

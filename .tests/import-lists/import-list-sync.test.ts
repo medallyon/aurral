@@ -1,3 +1,4 @@
+import { seedPlaylistOwner } from "../helpers/userFixtures.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
 import { test, beforeEach, afterAll, afterEach, vi, type MockInstance } from "vite-plus/test";
 import assert from "node:assert/strict";
@@ -117,6 +118,8 @@ const playlistItemsId = (url: string) => url.match(/\/playlists\/([^/]+)\/items/
 
 beforeEach(() => {
   resetDatabase(db);
+  seedPlaylistOwner(db, 7);
+  seedPlaylistOwner(db, 8);
   dbOps.updateSettings({
     integrations: {},
     onboardingComplete: true,
@@ -280,6 +283,51 @@ test("a Spotify rejection pauses that owner's remaining playlists until Spotify 
       flowPlaylistConfig.getStaticPlaylist(playlist.id)!.tracks.map((track) => track.trackName),
       [`Song from ${requireFixture(playlist.importSource).externalId}`],
     );
+  }
+});
+
+test("a login renewal that times out holds back only that owner's playlists until the next run", async () => {
+  vi.spyOn(logger, "warn").mockImplementation(() => {});
+  vi.spyOn(logger, "error").mockImplementation(() => {});
+  vi.spyOn(logger, "info").mockImplementation(() => {});
+  spotifyConnectionStore.saveConnection(7, {
+    accessToken: "expired-token",
+    refreshToken: "refresh",
+    expiresAt: Date.now() - 1000,
+  });
+  connectSpotify(8, "working-token");
+  let relayAnswers = false;
+  const requests = stubSpotify(({ url }) => {
+    if (!url.includes("spotify.lidarr.audio"))
+      return jsonResponse(playlistPage(playlistItemsId(url)));
+    if (relayAnswers) return jsonResponse({ access_token: "renewed", expires_in: 3600 });
+    throw new DOMException("Timed out", "TimeoutError");
+  });
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    const controller = new AbortController();
+    if (ms === 120_000 && !relayAnswers) controller.abort(new DOMException("x", "TimeoutError"));
+    return controller.signal;
+  });
+  const waiting = [
+    createSyncedPlaylist("Waiting A", 7, "spotify-playlist", "waiting-a"),
+    createSyncedPlaylist("Waiting B", 7, "spotify-playlist", "waiting-b"),
+  ];
+  createSyncedPlaylist("Other Owner", 8, "spotify-playlist", "other-owner");
+  const syncedIds = () => requests.map(({ url }) => playlistItemsId(url)).filter(Boolean);
+  try {
+    await runScheduledSync();
+    assert.deepEqual(syncedIds(), ["other-owner"]);
+    const stored = waiting.map(({ id }) =>
+      requireFixture(flowPlaylistConfig.getStaticPlaylist(id)?.importSource),
+    );
+    assert.match(String(stored[0]?.lastSyncError), /took too long/);
+    assert.equal(stored[1]?.lastSyncError, null);
+
+    relayAnswers = true;
+    await runScheduledSync();
+    assert.deepEqual(syncedIds(), ["other-owner", "waiting-a", "waiting-b"]);
+  } finally {
+    timeout.mockRestore();
   }
 });
 
@@ -447,4 +495,56 @@ test("a sync keeps the IDs Aurral already found for tracks still in the playlist
     tracksRemoved: 0,
     acceptedNotStoredCount: 0,
   });
+});
+
+test("a Spotify sync records when tracks were added, fills missing dates and keeps stored ones", async () => {
+  connectSpotify(7, "working-token");
+  const entry = (name: string, addedAt: string) => ({
+    added_at: addedAt,
+    item: { type: "track", name, artists: [{ name: "New Artist" }], album: { name: "New Album" } },
+  });
+  const placeholder = entry("Before Spotify recorded dates", "1970-01-01T00:00:00Z");
+  let items = [entry("Kept", "2024-01-02T03:04:05Z"), placeholder];
+  stubSpotify(() => jsonResponse({ items, next: null, total: items.length, offset: 0 }));
+  const playlist = createSyncedPlaylist("Dated", 7, "spotify-playlist", "dated");
+  const sync = async () => {
+    spotifyClient.clearPlaylistTrackCache();
+    await syncStaticPlaylistImport({ playlistId: playlist.id, user: { id: 7 }, force: true });
+  };
+  const dates = () =>
+    Object.fromEntries(
+      (flowPlaylistConfig.getStaticPlaylist(playlist.id, true)?.tracks ?? []).map((track) => [
+        track.trackName,
+        track.addedAt,
+      ]),
+    );
+
+  await sync();
+  assert.partialDeepStrictEqual(dates(), {
+    Kept: Date.parse("2024-01-02T03:04:05Z"),
+    "Before Spotify recorded dates": undefined,
+  });
+
+  db.prepare("UPDATE playlist_tracks SET added_at = NULL WHERE track_name = 'Kept'").run();
+  invalidateFlowPlaylistConfigCache();
+  items = [
+    entry("Kept", "2025-01-02T00:00:00Z"),
+    entry("Added", "2025-06-07T00:00:00Z"),
+    placeholder,
+  ];
+  await sync();
+  const synced = {
+    Kept: Date.parse("2025-01-02T00:00:00Z"),
+    Added: Date.parse("2025-06-07T00:00:00Z"),
+    "Before Spotify recorded dates": undefined,
+  };
+  assert.partialDeepStrictEqual(dates(), synced);
+
+  items = [
+    entry("Kept", "2026-01-01T00:00:00Z"),
+    entry("Added", "2026-01-01T00:00:00Z"),
+    placeholder,
+  ];
+  await sync();
+  assert.partialDeepStrictEqual(dates(), synced);
 });

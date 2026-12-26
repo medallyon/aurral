@@ -12,6 +12,7 @@ const [
   subsonic,
   libraryStore,
   { rebuildLibraryGenreStats },
+  { rebuildLibraryGenreIndex },
   { forwardWorkerBroadcast },
   { flowPlaylistConfig },
   { downloadTracker },
@@ -22,6 +23,7 @@ const [
   () => import("../../backend/services/subsonicLibraryService.ts"),
   () => import("../../backend/services/libraryMediaStore.ts"),
   () => import("../../backend/services/libraryQueryService.ts"),
+  () => import("../../backend/config/library-genre-index.ts"),
   () => import("../../backend/services/appRuntime.ts"),
   () => import("../../backend/services/playlists/flowPlaylistConfig.ts"),
   () => import("../../backend/services/downloadJobs/downloadTracker.ts"),
@@ -125,6 +127,7 @@ test("Subsonic genres come from the last library scan until the library changes"
         metadata,
       );
     }
+    rebuildLibraryGenreIndex(db);
   };
 
   await completeScan();
@@ -164,24 +167,24 @@ test("saving a long playlist queue looks up the Library once, not once per track
     downloadTracker.setDone(jobId, `/tmp/${track.trackName}.mp3`);
     return jobId;
   });
-  const prepared: string[] = [];
-  const prepare = db.prepare.bind(db);
-  vi.spyOn(db, "prepare").mockImplementation((sql) => {
-    prepared.push(String(sql));
-    return prepare(sql);
-  });
+  const statement = Object.getPrototypeOf(db.prepare("SELECT 1"));
+  const reads = ["all", "get", "iterate"].map((method) => vi.spyOn(statement, method));
   const save = (ids: string[]) => {
-    prepared.length = 0;
+    for (const read of reads) read.mockClear();
     savePlayerQueue(user, {
       entries: ids.map((jobId) => ({ jobId })),
       current: 0,
       positionMs: 0,
       device: "test",
     });
-    return prepared.length;
+    return reads
+      .flatMap((read) => read.mock.contexts)
+      .filter((query) => /\blibrary_tracks\b/.test(query.source)).length;
   };
 
-  assert.equal(save(jobIds), save(jobIds.slice(0, 2)));
+  const lookups = save(jobIds);
+  assert.ok(lookups > 0);
+  assert.equal(lookups, save(jobIds.slice(0, 2)));
   assert.deepEqual(
     getPlayQueue(user).entry.map((song) => song.title),
     tracks.slice(0, 2).map((track) => track.trackName),

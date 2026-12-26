@@ -164,7 +164,10 @@ test("playlist fetch follows every current Spotify page without a client-side si
   assert.equal(urls.length, 201);
   assert.equal(new URL(requireFixture(urls[0])).pathname, "/v1/playlists/playlist/items");
   assert.equal(new URL(requireFixture(urls[0])).searchParams.get("limit"), "50");
-  assert.match(new URL(requireFixture(urls[0])).searchParams.get("fields")!, /items\(item\(/);
+  assert.match(
+    new URL(requireFixture(urls[0])).searchParams.get("fields")!,
+    /items\(added_at,item\(/,
+  );
   assert.equal(new URL(requireFixture(urls[0])).searchParams.get("additional_types"), "episode");
   assert.match(new URL(requireFixture(urls[0])).searchParams.get("fields")!, /\btotal\b/);
   assert.match(new URL(requireFixture(urls[0])).searchParams.get("fields")!, /\boffset\b/);
@@ -392,5 +395,48 @@ test("Spotify rejects a repeated continuation before accepting duplicate pages",
     assert.equal(fetch.mock.calls.length, 2);
   } finally {
     fetch.mockRestore();
+  }
+});
+
+test("a slow login renewal is waited for, then gives up after two minutes", async () => {
+  spotifyConnectionStore.saveConnection(7, {
+    accessToken: "expired-access-token",
+    refreshToken: "valid-refresh-token",
+    expiresAt: Date.now() - 1000,
+  });
+  let renewalTakesMs = Infinity;
+  globalThis.fetch = async (input, init) => {
+    if (String(input).startsWith("https://api.spotify.com/")) {
+      return jsonResponse(200, { items: [], next: null });
+    }
+    return new Promise<Response>((resolve, reject) => {
+      init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason));
+      if (renewalTakesMs === Infinity) return;
+      setTimeout(
+        () => resolve(jsonResponse(200, { access_token: "renewed", expires_in: 3600 })),
+        renewalTakesMs,
+      );
+    });
+  };
+  vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), ms);
+    return controller.signal;
+  });
+  try {
+    const failed = assert.rejects(spotifyClient.listPlaylists(7), {
+      code: "SPOTIFY_RENEW_TIMEOUT",
+    });
+    await vi.advanceTimersByTimeAsync(120_000);
+    await failed;
+    renewalTakesMs = 60_000;
+    const playlists = spotifyClient.listPlaylists(7);
+    await vi.advanceTimersByTimeAsync(renewalTakesMs);
+    await playlists;
+    assert.equal(spotifyConnectionStore.getConnection(7)!.accessToken, "renewed");
+  } finally {
+    timeout.mockRestore();
+    vi.useRealTimers();
   }
 });

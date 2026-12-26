@@ -1,5 +1,11 @@
 import * as v from "valibot";
-import { buildPlaylistTrackIdentity, dedupePlaylistTracks } from "../playlists/playlistTracks.ts";
+import {
+  buildPlaylistTrackIdentity,
+  excludedPlaylistEntry,
+  dedupePlaylistTracks,
+  toSourceAddedAt,
+  type SourceAddedAt,
+} from "../playlists/playlistTracks.ts";
 import { lenient, lenientText } from "../integrationData.ts";
 import { catalogueTrackIds, isrcKey, NO_CATALOGUE_IDS } from "./catalogueIds.ts";
 
@@ -18,7 +24,11 @@ const spotifyPlaylistTrackSchema = lenient(
 
 export const spotifyPlaylistItemSchema = v.fallback(
   v.nullable(
-    v.looseObject({ item: spotifyPlaylistTrackSchema, track: spotifyPlaylistTrackSchema }),
+    v.looseObject({
+      added_at: lenientText,
+      item: spotifyPlaylistTrackSchema,
+      track: spotifyPlaylistTrackSchema,
+    }),
   ),
   null,
 );
@@ -42,22 +52,11 @@ type ParsedSpotifyTrack = {
   trackName: string;
   albumName: string | null;
   durationMs: number | null;
+  sourceAddedAt: SourceAddedAt;
 } & ReturnType<typeof catalogueTrackIds>;
 
-const excludedSpotifyEntry = (
-  position: number,
-  stat: "unavailable" | "podcast" | "incomplete",
-  trackName?: string | null,
-) => ({
-  kind: "excluded" as const,
-  stat,
-  entry:
-    trackName !== undefined
-      ? { position, reason: stat, trackName: trackName || null }
-      : { position, reason: stat },
-});
-
 function buildParsedSpotifyTrack(
+  item: SpotifyPlaylistItem,
   track: NonNullable<ReturnType<typeof spotifyTrack>>,
   artistName: string,
   trackName: string,
@@ -69,6 +68,8 @@ function buildParsedSpotifyTrack(
     trackName,
     albumName: String(track.album?.name || "").trim() || null,
     durationMs: durationMs > 0 ? durationMs : null,
+    // Spotify reports 1970-01-01 for tracks added before it recorded dates.
+    sourceAddedAt: toSourceAddedAt(Date.parse(String(item?.added_at))),
     ...catalogueTrackIds(ids, [isrcKey(track.external_ids?.isrc)]),
   };
 }
@@ -85,16 +86,19 @@ function parseSpotifyEntry(
       entry: ExcludedSpotifyEntry;
     } {
   const track = spotifyTrack(item);
-  if (!track) return excludedSpotifyEntry(position, "unavailable");
+  if (!track) return excludedPlaylistEntry(position, "unavailable");
   if (track.type && track.type !== "track") {
-    return excludedSpotifyEntry(position, "podcast", track.name);
+    return excludedPlaylistEntry(position, "podcast", track.name);
   }
   const trackName = String(track.name || "").trim();
   const artistName = String(track.artists?.[0]?.name || "").trim();
   if (!trackName || !artistName) {
-    return excludedSpotifyEntry(position, "incomplete", trackName);
+    return excludedPlaylistEntry(position, "incomplete", trackName);
   }
-  return { kind: "track", track: buildParsedSpotifyTrack(track, artistName, trackName, ids) };
+  return {
+    kind: "track",
+    track: buildParsedSpotifyTrack(item, track, artistName, trackName, ids),
+  };
 }
 
 export function parseSpotifyPlaylistItems(

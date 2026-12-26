@@ -1,8 +1,10 @@
 import { db } from "../../config/db-sqlite.ts";
+import { syncArtistGenreIndex } from "../../config/library-genre-index.ts";
 import {
   clearLibraryManagement,
   invalidateLibraryManagementCache,
 } from "../libraryManagementStore.ts";
+import { flowPlaylistConfig } from "../playlists/flowPlaylistConfig.ts";
 import { getLibraryIndexLastModified } from "../libraryQueryService.ts";
 import { readRawLibraryMetadata } from "../libraryMetadata.ts";
 import { albumIsOwned } from "../albumOwnership.ts";
@@ -45,6 +47,7 @@ import {
   matchLibraryAlbumTrack,
   removeEmptyLibraryAlbum,
   touchLibraryAlbum,
+  trackMatchTitles,
   unlinkFilelessAlbumTrack,
 } from "./entities.ts";
 import {
@@ -97,6 +100,7 @@ const UNFILED_ALBUM_TRACKS = `FROM library_album_tracks AS link
    JOIN library_tracks AS track ON track.id = link.track_id
    WHERE (NOT ${albumIsOwned("album")} OR (json_valid(album.metadata_json)
        AND json_extract(album.metadata_json, '$.trackList.release') IS NOT NULL
+       AND link.saved = 0
        AND json_valid(track.metadata_json)
        AND json_type(track.metadata_json, '$.tags') IS NOT NULL))
      AND NOT EXISTS (
@@ -267,6 +271,29 @@ function isLegacyListingMissingEvidence(
   return durationMs == null;
 }
 
+function findUniqueNamedFoldTarget(
+  track: LibraryTrackCopy,
+  targets: readonly LibraryTrackCopy[],
+  left: readonly LibraryTrackCopy[],
+  filled: ReadonlySet<number | undefined>,
+) {
+  const trackKey = songKey(track.title);
+  const songs = new Set(
+    targets
+      .filter((entry) => trackMatchTitles(entry).some((title) => songKey(title) === trackKey))
+      .map((entry) => entry.id),
+  );
+  if (songs.size !== 1) return null;
+  const candidate = targets.find(
+    (entry) => songs.has(entry.id) && !entry.has_files && !filled.has(entry.id),
+  );
+  if (!candidate) return null;
+  const candidateKeys = new Set(trackMatchTitles(candidate).map(songKey).filter(Boolean));
+  return left.filter((other) => candidateKeys.has(songKey(other.title))).length === 1
+    ? candidate
+    : null;
+}
+
 // An untagged copy of a track its album already lists with MusicBrainz IDs
 // is that track: the one at its place, else, for copies numbered another way,
 // as one disc for a release of several, the only one with its title that has
@@ -313,13 +340,11 @@ function planTrackCopyFolds({ id: albumId }: { id: number }) {
   const filled = new Set(folds.map(([, match]) => match?.id));
   const left = folds.filter(([, match]) => !match).map(([track]) => track);
   for (const track of left) {
-    const named = (entry: LibraryTrackCopy) => songKey(entry.title) === songKey(track.title);
-    const songs = new Set(targets.filter(named).map((entry) => entry.id));
-    const match =
-      songs.size === 1 &&
-      left.filter(named).length === 1 &&
-      targets.find((entry) => songs.has(entry.id) && !entry.has_files && !filled.has(entry.id));
-    if (match) folds.push([track, match]);
+    const match = findUniqueNamedFoldTarget(track, targets, left, filled);
+    if (match) {
+      filled.add(match.id);
+      folds.push([track, match]);
+    }
   }
   const moves = [...copies, ...folds].filter(
     (move): move is readonly [LibraryTrackCopy, LibraryTrackCopy] => Boolean(move[1]),
@@ -435,16 +460,26 @@ export function mergeReleaseKeyedLibraryAlbums() {
   db.transaction(() => {
     for (const pair of pairs) {
       db.prepare<[number, number, number]>(
-        `INSERT OR IGNORE INTO library_album_tracks (album_id, track_id, disc_number, track_number, created_at)
-         SELECT ?, link.track_id, link.disc_number, link.track_number, link.created_at
+        `INSERT OR IGNORE INTO library_album_tracks (album_id, track_id, disc_number, track_number, monitored, saved, created_at)
+         SELECT ?, link.track_id, link.disc_number, link.track_number, link.monitored, link.saved, link.created_at
          FROM library_album_tracks AS link
          WHERE link.album_id = ? AND NOT EXISTS (
            SELECT 1 FROM library_album_tracks AS kept WHERE kept.album_id = ? AND kept.track_id = link.track_id
          )`,
       ).run(pair.albumId, pair.duplicateId, pair.albumId);
       db.prepare<[number, number]>(
+        `UPDATE library_album_tracks AS kept
+         SET monitored = MAX(kept.monitored, merged.monitored), saved = MAX(kept.saved, merged.saved)
+         FROM (
+           SELECT track_id, MAX(monitored) AS monitored, MAX(saved) AS saved
+           FROM library_album_tracks WHERE album_id = ? GROUP BY track_id
+         ) AS merged
+         WHERE kept.album_id = ? AND kept.track_id = merged.track_id`,
+      ).run(pair.duplicateId, pair.albumId);
+      db.prepare<[number, number]>(
         "UPDATE library_media_files SET album_id = ? WHERE album_id = ?",
       ).run(pair.albumId, pair.duplicateId);
+      flowPlaylistConfig.repointLibraryAlbum(pair.duplicateId, pair.albumId);
       moveLibraryMarks("album", pair.duplicateKey, pair.albumKey);
       db.prepare<[number]>("DELETE FROM library_album_tracks WHERE album_id = ?").run(
         pair.duplicateId,
@@ -743,6 +778,9 @@ function splitLegacyTracks(moves: LegacyKeyedMove[], removedTrackIds: number[]) 
     if (track.monitored === 1) {
       for (const target of targets) {
         db.prepare<[number]>("UPDATE library_tracks SET monitored = 1 WHERE id = ?").run(target.id);
+        db.prepare<[number]>(
+          "UPDATE library_album_tracks SET monitored = 1 WHERE track_id = ?",
+        ).run(target.id);
       }
     }
     const hasFiles = db
@@ -752,6 +790,7 @@ function splitLegacyTracks(moves: LegacyKeyedMove[], removedTrackIds: number[]) 
       .get(track.id);
     if (hasFiles) continue;
     moveQueuedLibrarySong(track.identity_key, firstTarget.identity_key);
+    flowPlaylistConfig.repointLibraryTrack(track.id, firstTarget.id);
     deleteLibraryMarks("song", track.identity_key);
     db.prepare<[number]>("DELETE FROM library_tracks WHERE id = ?").run(track.id);
     removedTrackIds.push(track.id);
@@ -761,7 +800,8 @@ function splitLegacyTracks(moves: LegacyKeyedMove[], removedTrackIds: number[]) 
 function splitLegacyAlbums(moves: LegacyKeyedMove[], removedAlbumIds: number[]) {
   for (const [fromId, toIds] of collectMoveTargets(moves, "fromAlbumId", "toAlbumId")) {
     const { row: album, targets } = readLegacyTargets("library_albums", fromId, toIds);
-    if (!album || !targets.length) continue;
+    const [firstTarget] = targets;
+    if (!album || !firstTarget) continue;
     for (const target of targets)
       copyLibraryMarks("album", album.identity_key, target.identity_key);
     const final = !db
@@ -792,6 +832,7 @@ function splitLegacyAlbums(moves: LegacyKeyedMove[], removedAlbumIds: number[]) 
       }
     }
     if (!final) continue;
+    flowPlaylistConfig.repointLibraryAlbum(album.id, firstTarget.id);
     deleteLibraryMarks("album", album.identity_key);
     clearLibraryManagement("album", album.id);
     db.prepare<[number]>("DELETE FROM library_albums WHERE id = ?").run(album.id);
@@ -812,15 +853,14 @@ function splitLegacyArtists(moves: LegacyKeyedMove[], removedArtistIds: number[]
         (key) => metadata[key] !== undefined && targetMetadata[key] === undefined,
       );
       if (carried.length) {
+        const nextMetadataJson = stringify({
+          ...targetMetadata,
+          ...Object.fromEntries(carried.map((key) => [key, metadata[key]])),
+        });
         db.prepare<[string | null, number]>(
           "UPDATE library_artists SET metadata_json = ? WHERE id = ?",
-        ).run(
-          stringify({
-            ...targetMetadata,
-            ...Object.fromEntries(carried.map((key) => [key, metadata[key]])),
-          }),
-          target.id,
-        );
+        ).run(nextMetadataJson, target.id);
+        syncArtistGenreIndex(db, { ...target, metadata_json: nextMetadataJson });
       }
       db.prepare<[number, number]>(
         `INSERT OR IGNORE INTO library_management
@@ -852,6 +892,12 @@ export function splitLegacyKeyedLibraryRows(moves: LegacyKeyedMove[]) {
   };
   db.transaction(() => {
     for (const move of moves) {
+      flowPlaylistConfig.moveRefiledLibraryFileReferences({
+        fromTrackId: move.fromTrackId,
+        fromAlbumId: move.fromAlbumId,
+        toTrackId: move.toTrackId,
+        toAlbumId: move.toAlbumId,
+      });
       if (move.fromAlbumId == null || move.fromAlbumId === move.toAlbumId) continue;
       db.prepare<[number, number, number, number]>(
         `DELETE FROM library_album_tracks WHERE album_id = ? AND track_id = ? AND NOT EXISTS (

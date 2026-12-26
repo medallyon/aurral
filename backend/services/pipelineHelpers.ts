@@ -10,7 +10,8 @@ import {
 import { recordRequestGroupDownloaded } from "./aurralHistoryRequests.ts";
 import { emitPluginEvent } from "./plugins/pluginEvents.ts";
 import { scheduleLibraryScan } from "./libraryScanWorker.ts";
-import { logger } from "./logger.ts";
+import { logger, safeLogDiagnostic } from "./logger.ts";
+import { fileLoudness } from "./audioLoudness.ts";
 import { playlistManager } from "./playlists/playlistManager.ts";
 
 // Fields of a search in progress; a new search or a download clears them.
@@ -148,7 +149,18 @@ export type PipelineSuccessJob = Parameters<typeof finalizeQualityUpgradeSuccess
   Partial<
     Pick<
       DownloadJob,
-      "trackName" | "artistName" | "trackMbid" | "downloadSource" | "requestGroupId"
+      | "trackName"
+      | "artistName"
+      | "trackMbid"
+      | "artistMbid"
+      | "albumMbid"
+      | "releaseMbid"
+      | "durationMs"
+      | "artistAliases"
+      | "cause"
+      | "requestKind"
+      | "downloadSource"
+      | "requestGroupId"
     >
   >;
 
@@ -160,14 +172,47 @@ type PipelineJobSuccessOptions = {
   album?: string | null;
   quality?: ReturnType<typeof classifyAudioQuality> | null;
   onSuccess?: () => unknown;
+  scanLibrary?: boolean;
 };
 
 async function runCommittedTrackPostActions(
   job: PipelineSuccessJob,
   committedFinalPath: string,
   albumName: string | null | undefined,
+  scanLibrary: boolean,
 ) {
   if (!committedFinalPath) return;
+  if (scanLibrary) {
+    scheduleLibraryScan({
+      includeReadOnly: false,
+      changedPaths: [committedFinalPath],
+    });
+  }
+  if (
+    job.downloadSource === "ytdlp" &&
+    job.cause?.kind === "request" &&
+    job.requestKind === "track" &&
+    job.artistName &&
+    job.trackName &&
+    job.albumMbid
+  ) {
+    const { artistName, trackName } = job;
+    void import("./ytdlpPrepare.ts")
+      .then(({ prepareNextAlbumTrackForFastYtdlp }) =>
+        prepareNextAlbumTrackForFastYtdlp({
+          artistName,
+          trackName,
+          albumName,
+          albumMbid: job.albumMbid,
+          artistMbid: job.artistMbid,
+          trackMbid: job.trackMbid,
+          releaseMbid: job.releaseMbid,
+          durationMs: job.durationMs,
+          artistAliases: job.artistAliases,
+        }),
+      )
+      .catch(() => undefined);
+  }
   if (job.trackName && job.artistName) {
     const { saveSidecarLyrics } = await import("./lyricsService.ts");
     void saveSidecarLyrics(committedFinalPath, {
@@ -181,10 +226,13 @@ async function runCommittedTrackPostActions(
       }),
     );
   }
-  scheduleLibraryScan({
-    includeReadOnly: false,
-    changedPaths: [committedFinalPath],
-  });
+  // Volume leveling skips a song whose loudness isn't known when it starts.
+  void fileLoudness(committedFinalPath).catch((error: unknown) =>
+    logger.warn("library", "Could not measure the track's loudness", {
+      path: committedFinalPath,
+      reason: safeLogDiagnostic(error),
+    }),
+  );
   void import("./managedSlskd.ts")
     .then(({ scheduleManagedSlskdShareRescan }) => scheduleManagedSlskdShareRescan())
     .catch(() => undefined);
@@ -227,6 +275,7 @@ export async function recordPipelineJobSuccess({
   album,
   quality,
   onSuccess,
+  scanLibrary = true,
 }: PipelineJobSuccessOptions) {
   if (job.upgradeForJobId) {
     if (onSuccess) await onSuccess();
@@ -243,7 +292,7 @@ export async function recordPipelineJobSuccess({
   if (markedDone === false) return false;
   if (quality) downloadTracker.updateQuality(job.id, quality);
 
-  await runCommittedTrackPostActions(job, committedFinalPath, albumName);
+  await runCommittedTrackPostActions(job, committedFinalPath, albumName, scanLibrary);
   if (onSuccess) await onSuccess();
   recordTrackJobCompleted(downloadTracker.getJob(job.id) ?? job);
   await notifyCompletedTrack(job, committedFinalPath, albumName);

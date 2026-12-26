@@ -1,7 +1,9 @@
+import { GUEST } from "./utils/server.ts";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App.tsx";
-import "@fontsource-variable/inter/opsz.css";
+import "@fontsource-variable/plus-jakarta-sans";
+import "@fontsource-variable/archivo";
 import "./index.css";
 import { reportClientError, startErrorReporting } from "./utils/errorReporting.ts";
 import { getBootstrapStatus } from "./utils/appHealth.ts";
@@ -10,21 +12,25 @@ import { getBrowserStorage } from "./utils/browserCapabilities.ts";
 import { prefetchRoute, prefetchRouteModule } from "./navigation/routePrefetch.ts";
 import {
   getBootBootstrapPromise,
-  getBootDiscoverHomePromise,
   getBootLibraryHomePromise,
   getBootResponsePromises,
 } from "./utils/bootPrefetch.ts";
 
 const UPDATE_RELOAD_AT_KEY = "aurral:update-reload-at";
 const UPDATE_RELOAD_COOLDOWN_MS = 30000;
-const PRELOAD_WAIT_MS = 250;
+const PRELOAD_WAIT_MS = 80;
 
 const prefetchCurrentRoute = async () => {
   const routePath = getAppRoutePath();
   prefetchRouteModule(routePath);
+  if (GUEST) return;
   const bootstrap = await getBootstrapStatus();
   if (bootstrap.onboardingRequired || (bootstrap.authRequired && !bootstrap.user)) return;
-  await prefetchRoute(routePath, { userId: bootstrap.user?.id ?? null });
+  const { user } = bootstrap;
+  await prefetchRoute(routePath, {
+    userId: user?.id ?? null,
+    canAccessPlaylists: user?.role === "admin" || Boolean(user?.permissions.accessPlaylists),
+  });
 };
 
 const waitBriefly = (promises: (Promise<unknown> | null)[]) => {
@@ -46,20 +52,18 @@ if (!window.location.pathname.endsWith("/oauth.html")) {
     sessionStorage?.setItem(UPDATE_RELOAD_AT_KEY, String(Date.now()));
     window.location.reload();
   });
-  startErrorReporting();
+  if (!GUEST) startErrorReporting();
   const routePath = getAppRoutePath();
   const rawSource = (new URLSearchParams(window.location.search).get("source") || "").trim();
   const bootSource = rawSource === "local" || rawSource.startsWith("friend:") ? rawSource : "";
   const routeModuleReady = prefetchRouteModule(routePath);
   const bootstrapReady = getBootBootstrapPromise();
   const libraryHomeReady = getBootLibraryHomePromise(bootSource);
-  const discoverHomeReady = getBootDiscoverHomePromise();
   const routeResponsesReady = getBootResponsePromises();
   void waitBriefly([
     routeModuleReady,
     bootstrapReady,
     libraryHomeReady,
-    discoverHomeReady,
     ...routeResponsesReady,
   ]).then(() => {
     prefetchCurrentRoute().catch(() => {});

@@ -1,9 +1,8 @@
 import { getAppBasePath } from "../basePath.ts";
 import { getBrowserCaches, getBrowserStorage, getServiceWorker } from "../browserCapabilities.ts";
-import { activeServer, HOSTED, updateActiveServer } from "../server.ts";
+import { activeServer, GUEST, HOSTED, updateActiveServer } from "../server.ts";
 import {
   clearBootBootstrap,
-  clearBootDiscoverHome,
   clearBootLibraryHome,
   clearBootResponses,
   consumeBootResponse,
@@ -20,14 +19,14 @@ const getDefaultApiBaseUrl = () => {
 export const API_BASE_URL = import.meta.env.VITE_API_URL || getDefaultApiBaseUrl();
 const REQUEST_TIMEOUT_MS = 30000;
 
-export interface ApiErrorBody {
+interface ApiErrorBody {
   message?: string;
   error?: string | Record<string, unknown>;
   code?: string;
   methods?: unknown;
 }
 
-export interface ApiErrorResponse {
+interface ApiErrorResponse {
   status: number;
   statusText: string;
   headers: Headers;
@@ -142,10 +141,18 @@ const awaitWithSignal = <T>(promise: Promise<T>, signal?: AbortSignal | null): P
   });
 };
 
+const loadGuestApi =
+  import.meta.env.VITE_HOSTED && GUEST ? () => import("../../hosted/guest/api.ts") : null;
+
 export const apiFetchWithin =
   (timeoutMs: number) =>
   async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const url = input instanceof Request ? input.url : String(input);
+    if (loadGuestApi) {
+      const { guestRequest } = await loadGuestApi();
+      init.signal?.throwIfAborted();
+      return ensureOk(await awaitWithSignal(guestRequest(url, init), init.signal), url);
+    }
     const method = (init.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
     if (method === "GET") {
       const preloaded = consumeBootResponse(url);
@@ -207,7 +214,6 @@ export const setStoredAuth = ({ token = "" }: { token?: string } = {}) => {
 export const clearAuthStorage = () => {
   clearBootBootstrap();
   clearBootLibraryHome();
-  clearBootDiscoverHome();
   clearBootResponses();
   if (HOSTED) return updateActiveServer({ token: "" });
   getBrowserStorage("session")?.removeItem(AUTH_TOKEN_KEY);
@@ -320,5 +326,14 @@ export const buildAuthenticatedApiUrl = (path: string, params: Record<string, un
 
 export const resolveAuthenticatedApiAssetUrl = (value: string | null | undefined) => {
   const url = String(value || "");
-  return url.startsWith("/api/") ? buildAuthenticatedApiUrl(url.replace(/^\/api/, "")) : url;
+  if (!url.startsWith("/api/")) return url;
+  const path = url.slice(4);
+  const start = path.indexOf("?");
+  if (start < 0) return buildAuthenticatedApiUrl(path);
+  const query = path
+    .slice(start + 1)
+    .split("&")
+    .filter((part) => !part.startsWith("token="))
+    .join("&");
+  return buildAuthenticatedApiUrl(path.slice(0, start) + (query ? `?${query}` : ""));
 };
