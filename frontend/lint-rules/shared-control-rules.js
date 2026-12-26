@@ -1,3 +1,5 @@
+import { resolveConstantInitializer } from "./resolve-constant-initializer.js";
+
 function readAttribute(element, name) {
   return element.openingElement.attributes.find(
     (attribute) => attribute.type === "JSXAttribute" && attribute.name.name === name,
@@ -6,23 +8,6 @@ function readAttribute(element, name) {
 
 function readStringValue(node) {
   if (node?.type === "Literal" && typeof node.value === "string") return node.value;
-  return null;
-}
-
-function resolveConstantInitializer(identifier, scope) {
-  if (identifier.type !== "Identifier") return null;
-
-  for (let current = scope; current; current = current.upper) {
-    const variable = current.set.get(identifier.name);
-    if (!variable) continue;
-
-    const definition = variable.defs.find(
-      (entry) => entry.type === "Variable" && entry.node.type === "VariableDeclarator",
-    );
-    if (definition?.parent?.kind !== "const") return null;
-    return definition.node.init;
-  }
-
   return null;
 }
 
@@ -287,6 +272,8 @@ export const sharedControlRules = {
       standardAction: "Use the shared .btn base class for standard action buttons.",
       iconAction: "Use TooltipButton with a .btn class for icon-only actions.",
       sharedButtonBase: "Add the .btn base class to TooltipButton.",
+      nativeSelect:
+        "Use Select from frontend/src/components/Select.tsx instead of a native <select>.",
     },
     schema: [],
   },
@@ -295,6 +282,10 @@ export const sharedControlRules = {
       JSXElement(element) {
         const name = element.openingElement.name;
         if (name.type !== "JSXIdentifier") return;
+        if (name.name === "select") {
+          context.report({ node: element.openingElement, messageId: "nativeSelect" });
+          return;
+        }
         if (name.name !== "button" && name.name !== "TooltipButton") return;
 
         const scope = context.sourceCode.getScope(element);

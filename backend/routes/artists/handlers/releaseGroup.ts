@@ -1,3 +1,4 @@
+import { catalogEditions, extractReleaseLabels } from "../../../../lib/albumEditions.ts";
 import { Hono, type Context } from "hono";
 import * as v from "valibot";
 import { UUID_REGEX } from "../../../../lib/uuid.ts";
@@ -8,7 +9,7 @@ import type { AppEnv } from "../../../middleware/requestUser.ts";
 import { validate } from "../../../middleware/validate.ts";
 import {
   fetchReleaseGroupCoverUrl,
-  savedReleaseGroupCoverUrl,
+  rememberReleaseGroupCoverUrl,
 } from "../../../services/releaseGroupCoverService.ts";
 import { selectAlbumCover } from "../../../services/imageRanking.ts";
 import { deezerPreviewSearchPath } from "../../../../lib/deezerPreview.ts";
@@ -24,12 +25,7 @@ import {
   toLegacyReleaseGroupSummary,
 } from "../../../services/providers/metadataMappers.ts";
 import { logger } from "../../../services/logger.ts";
-import {
-  albumEditions,
-  chooseAlbumEdition,
-  editionOf,
-  libraryRelease,
-} from "../../../services/releaseResolver.ts";
+import { chooseAlbumEdition, libraryRelease } from "../../../services/releaseResolver.ts";
 import { asAppError } from "../../../../lib/errors.ts";
 import { queryText } from "../utils.ts";
 
@@ -58,20 +54,29 @@ function resolveReleaseGroupCoverUrl(
   mbid: string,
   album: Awaited<ReturnType<typeof getAlbumByMbid>>,
 ) {
-  return (
-    savedReleaseGroupCoverUrl(mbid) || album.cover || selectAlbumCover(album.images)?.url || null
-  );
+  return rememberReleaseGroupCoverUrl(mbid, album.cover || selectAlbumCover(album.images)?.url);
 }
 
-const previewUrlForTrack = (artist: string, title: string, durationMs?: number | null) =>
-  artist && title ? deezerPreviewSearchPath(artist, title, durationMs) : null;
+const previewUrlForTrack = (
+  artist: string,
+  title: string,
+  durationMs?: number | null,
+  album?: {
+    title?: string | null;
+    artist?: string | null;
+    position?: number | null;
+    disc?: number | null;
+  },
+) => (artist && title ? deezerPreviewSearchPath(artist, title, durationMs, album) : null);
 
 function formatReleaseGroupTrack(
   track: Awaited<ReturnType<typeof getAlbumTracksByAlbumMbid>>[number],
   albumArtist: string,
+  albumTitle: string,
 ) {
   const id = track.recordingId || track.id;
   const position = track.trackPosition || track.trackNumber || 0;
+  const discNumber = track.mediumNumber || 1;
   const previewArtist = track.credits?.[0]?.name.trim() || albumArtist;
   return {
     id,
@@ -79,13 +84,18 @@ function formatReleaseGroupTrack(
     title: track.title,
     trackName: track.title,
     trackNumber: position,
-    discNumber: track.mediumNumber || 1,
+    discNumber,
     discTitle: track.discTitle,
     position,
     releaseMbid: track.releaseMbid || null,
     length: track.durationMs || null,
     popular: Boolean(track.popular),
-    preview_url: previewUrlForTrack(previewArtist, track.title, track.durationMs),
+    preview_url: previewUrlForTrack(previewArtist, track.title, track.durationMs, {
+      title: albumTitle,
+      artist: albumArtist,
+      position,
+      disc: discNumber,
+    }),
     ...(track.credits && { credits: track.credits }),
   };
 }
@@ -123,12 +133,16 @@ export default new Hono<AppEnv>()
 
       const album = await getAlbumByMbid(mbid);
       const primaryArtist = Array.isArray(album.artists) ? album.artists[0] : null;
+      const primaryRelease = chooseAlbumEdition(album, undefined);
       return c.json(
         {
           ...toLegacyReleaseGroupSummary(album, primaryArtist),
           genres: Array.isArray(album.genres) ? album.genres : [],
+          labels: extractReleaseLabels(primaryRelease, album.labels),
           overview: album.overview || "",
           coverUrl: resolveReleaseGroupCoverUrl(mbid, album),
+          ...(album.recordingCredits && { recordingCredits: album.recordingCredits }),
+          ...(album.recordingRelations && { recordingRelations: album.recordingRelations }),
         },
         200,
       );
@@ -218,19 +232,7 @@ export default new Hono<AppEnv>()
     try {
       const group = await getAlbumByMbid(mbid, { withFallbackReleases: true });
       const current = libraryRelease(group);
-      const editions = albumEditions(group, current);
-      return c.json(
-        {
-          editions: editions.map(({ id, name, date, trackCount }) => ({
-            id,
-            name,
-            date,
-            trackCount,
-          })),
-          library: editionOf(editions, current)?.id ?? null,
-        },
-        200,
-      );
+      return c.json(catalogEditions(group, current), 200);
     } catch (error) {
       const failure = asAppError(error);
       if (isMetadataNotFoundError(error)) {
@@ -255,8 +257,9 @@ export default new Hono<AppEnv>()
         }),
       ]);
       const albumArtist = album?.artists[0]?.name.trim() || "";
+      const albumTitle = album?.title.trim() || "";
       return c.json(
-        tracks.map((track) => formatReleaseGroupTrack(track, albumArtist)),
+        tracks.map((track) => formatReleaseGroupTrack(track, albumArtist, albumTitle)),
         200,
       );
     } catch (error) {

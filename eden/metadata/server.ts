@@ -1,8 +1,10 @@
+import { readFault } from "../fault.ts";
+import { tourFor } from "./shows.ts";
+import { createHash } from "node:crypto";
 import { createServer, type ServerResponse } from "node:http";
-import { selectAlbumCover, selectBestArtistImage } from "../../backend/services/imageRanking.ts";
+import { selectAlbumCover } from "../../backend/services/imageRanking.ts";
 import { genreSlug } from "../../backend/services/providers/metadataMappers.ts";
 import {
-  loadCatalogue,
   toV1Album,
   toV1Images,
   toV1Links,
@@ -11,8 +13,11 @@ import {
   type CatalogueArtist,
   shownListeners,
 } from "../catalogue/catalogue.ts";
-import { indexMusic, releaseDate, type Music } from "../outside/music.ts";
+import { catalogue, music } from "../catalogue/fixtures.ts";
+import { releaseDate, type Music } from "../outside/music.ts";
+import { buildPlaylistPools } from "./playlistPools.ts";
 import {
+  relatedTracks,
   searchAlbums,
   searchArtists,
   searchV1Albums,
@@ -20,9 +25,125 @@ import {
   searchV1Tracks,
 } from "./search.ts";
 
-const catalogue = loadCatalogue();
-const music = indexMusic(catalogue);
 const fresh = new Map(music.fresh.map((album) => [album.id, album]));
+
+function labelUuid(name: string) {
+  const hex = createHash("sha256").update(`eden-label:${name.toLowerCase()}`).digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+type EdenLabelRelease = {
+  id: string;
+  title: string;
+  artistId: string | null;
+  artistName: string;
+  type: string;
+  secondaryTypes: string[];
+  releaseDate: string | null;
+  cover: string | null;
+  catalogNumber: string | null;
+  listeners: number;
+};
+
+type EdenLabel = {
+  id: string;
+  name: string;
+  type: string | null;
+  country: string | null;
+  disambiguation: string;
+  aliases: string[];
+  links: { type: string; target: string }[];
+  listeners: number;
+  releases: EdenLabelRelease[];
+};
+
+function albumLabelNames(album: CatalogueAlbum) {
+  const names = new Set<string>();
+  for (const release of album.releases ?? []) {
+    for (const name of release.label ?? []) {
+      const trimmed = String(name || "").trim();
+      if (trimmed) names.add(trimmed);
+    }
+  }
+  return names;
+}
+
+function getOrCreateLabel(
+  byKey: Map<string, EdenLabel>,
+  byId: Map<string, EdenLabel>,
+  name: string,
+) {
+  const key = name.toLowerCase();
+  const existing = byKey.get(key);
+  if (existing) return existing;
+  const created: EdenLabel = {
+    id: labelUuid(name),
+    name,
+    type: "Original Production",
+    country: null,
+    disambiguation: "",
+    aliases: [],
+    links: [],
+    listeners: 0,
+    releases: [],
+  };
+  byKey.set(key, created);
+  byId.set(created.id, created);
+  return created;
+}
+
+function indexLabels(catalogueData: typeof catalogue) {
+  const byId = new Map<string, EdenLabel>();
+  const byKey = new Map<string, EdenLabel>();
+  for (const raw of catalogueData.albums.values()) {
+    const album = withFreshDate(raw);
+    const owner = album.artistid ? catalogueData.artists.get(album.artistid) : undefined;
+    const listeners = shownListeners(album.rating);
+    const entry: EdenLabelRelease = {
+      id: album.id,
+      title: album.title,
+      artistId: owner ? owner.id : (album.artistid ?? null),
+      artistName: owner ? owner.artistname : "",
+      type: album.type ?? "Album",
+      secondaryTypes: album.secondarytypes ?? [],
+      releaseDate: album.releasedate ?? null,
+      cover: albumCoverUrl(album),
+      catalogNumber: null,
+      listeners,
+    };
+    for (const name of albumLabelNames(album)) {
+      const label = getOrCreateLabel(byKey, byId, name);
+      label.listeners += listeners;
+      label.releases.push(entry);
+    }
+  }
+  for (const label of byId.values()) {
+    label.releases.sort(
+      (a, b) =>
+        (b.releaseDate ?? "").localeCompare(a.releaseDate ?? "") || a.title.localeCompare(b.title),
+    );
+  }
+  return { byId, all: [...byId.values()] };
+}
+
+function searchV1Labels(query: string, limit: number) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  return edenLabels.all
+    .filter((label) => label.name.toLowerCase().includes(needle))
+    .sort((a, b) => b.listeners - a.listeners || b.releases.length - a.releases.length)
+    .slice(0, limit)
+    .map((label) => ({
+      id: label.id,
+      name: label.name,
+      type: label.type,
+      country: label.country,
+      disambiguation: label.disambiguation,
+      aliases: label.aliases,
+      releaseCount: label.releases.length,
+      listeners: label.listeners,
+    }));
+}
 
 function linkedIds(key: string) {
   const [kind, value = ""] = key.split(":");
@@ -36,7 +157,10 @@ function linkedIds(key: string) {
     const album = music.albumByNumber.get(Number(value));
     return album ? [{ recordingId: null, albumId: album.id, artistId: album.artist.id }] : [];
   }
-  const artist = kind === "deezer-artist" ? music.artistByNumber.get(Number(value)) : null;
+  const artist =
+    kind === "deezer-artist" || kind === "apple-artist"
+      ? music.artistByNumber.get(Number(value))
+      : null;
   return artist ? [{ recordingId: null, albumId: null, artistId: artist.id }] : [];
 }
 
@@ -50,6 +174,8 @@ const withFreshDate = (album: CatalogueAlbum) => {
     releases: album.releases?.map((release) => ({ ...release, releasedate: date })),
   };
 };
+
+const edenLabels = indexLabels(catalogue);
 
 function albumReleaseStatuses(album?: CatalogueAlbum | null) {
   const releases = album?.releases ?? [];
@@ -140,11 +266,6 @@ function buildAppearsOn(catalogueData: typeof catalogue, indexed: Music) {
 
 const appearsOnByArtist = buildAppearsOn(catalogue, music);
 
-function artistBestImage(artist: CatalogueArtist | undefined) {
-  if (!artist) return null;
-  return selectBestArtistImage(toV1Images(artist.images))?.url ?? null;
-}
-
 function buildV1ArtistAlbumRef(ref: NonNullable<CatalogueArtist["Albums"]>[number]) {
   const rawAlbum = catalogue.albums.get(ref.Id);
   const album = rawAlbum ? withFreshDate(rawAlbum) : null;
@@ -178,7 +299,7 @@ function buildV1Artist(artist: CatalogueArtist) {
     id: entry.id,
     name: entry.name,
     score: Number((1.5 - index * 0.12).toFixed(4)),
-    image: artistBestImage(catalogue.artists.get(entry.id)),
+    image: entry.image,
     genres: catalogue.artists.get(entry.id)?.genres ?? [],
   }));
   return {
@@ -219,7 +340,7 @@ function buildGenres() {
       .map((artist) => ({
         id: artist.id,
         name: artist.name,
-        image: artistBestImage(catalogue.artists.get(artist.id)),
+        image: artist.image,
         listeners: artist.votes * 300,
       }));
     bySlug.set(key, { name, artists: members });
@@ -231,7 +352,8 @@ function buildGenres() {
 }
 
 const genres = buildGenres();
-const port = Number(process.env.PORT || 5002);
+const playlistPools = buildPlaylistPools(music, (id) => music.artistById.get(id)?.image ?? null);
+const port = Number(process.env.EDEN_PORT_METADATA || 5002);
 
 function send(response: ServerResponse, status: number, body: unknown) {
   response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
@@ -327,33 +449,30 @@ function handleEntityLookup(url: URL, response: ServerResponse): boolean {
   const album = legacyKind === "album" ? catalogue.albums.get(legacyId) : undefined;
   const entity =
     legacyKind === "artist" ? catalogue.artists.get(legacyId) : album && withFreshDate(album);
-  respondCatalogueEntity(response, legacyKind, legacyId, entity);
+  // Lidarr waits for each remote cover to time out on its private network.
+  respondCatalogueEntity(response, legacyKind, legacyId, entity && { ...entity, images: [] });
   return true;
 }
 
 function handleSearchRoute(url: URL, response: ServerResponse): boolean {
   const query = url.searchParams.get("q") ?? url.searchParams.get("query") ?? "";
   const limit = limitOf(url.searchParams, 24);
-  if (url.pathname === "/v1/search") {
-    send(response, 200, {
+  const artist = url.searchParams.get("artist") ?? "";
+  const v1SearchHandlers: Record<string, () => unknown> = {
+    "/v1/search": () => ({
       artists: searchV1Artists(catalogue, query, limit),
       albums: searchV1Albums(catalogue, query, "", limit),
       tracks: searchV1Tracks(catalogue, query, "", limit),
-    });
-    return true;
-  }
-  if (url.pathname === "/v1/search/artist") {
-    send(response, 200, { artists: searchV1Artists(catalogue, query, limit) });
-    return true;
-  }
-  if (url.pathname === "/v1/search/album") {
-    const artist = url.searchParams.get("artist") ?? "";
-    send(response, 200, { albums: searchV1Albums(catalogue, query, artist, limit) });
-    return true;
-  }
-  if (url.pathname === "/v1/search/track") {
-    const artist = url.searchParams.get("artist") ?? "";
-    send(response, 200, { tracks: searchV1Tracks(catalogue, query, artist, limit) });
+      labels: searchV1Labels(query, limit),
+    }),
+    "/v1/search/artist": () => ({ artists: searchV1Artists(catalogue, query, limit) }),
+    "/v1/search/album": () => ({ albums: searchV1Albums(catalogue, query, artist, limit) }),
+    "/v1/search/track": () => ({ tracks: searchV1Tracks(catalogue, query, artist, limit) }),
+    "/v1/search/label": () => ({ labels: searchV1Labels(query, limit) }),
+  };
+  const v1Handler = v1SearchHandlers[url.pathname];
+  if (v1Handler) {
+    send(response, 200, v1Handler());
     return true;
   }
   if (url.pathname.endsWith("/search/artist")) {
@@ -361,11 +480,137 @@ function handleSearchRoute(url: URL, response: ServerResponse): boolean {
     return true;
   }
   if (url.pathname.endsWith("/search/album")) {
-    const artist = url.searchParams.get("artist") ?? "";
     send(response, 200, searchAlbums(catalogue, query, artist, limit));
     return true;
   }
   return false;
+}
+
+const EDEN_LABEL_COMPARATORS: Record<string, (a: EdenLabelRelease, b: EdenLabelRelease) => number> =
+  {
+    popular: (a, b) =>
+      b.listeners - a.listeners || (b.releaseDate ?? "").localeCompare(a.releaseDate ?? ""),
+    dateAsc: (a, b) =>
+      (a.releaseDate ?? "9999").localeCompare(b.releaseDate ?? "9999") ||
+      a.title.localeCompare(b.title),
+    titleAsc: (a, b) => a.title.localeCompare(b.title),
+    dateDesc: (a, b) =>
+      (b.releaseDate ?? "").localeCompare(a.releaseDate ?? "") || a.title.localeCompare(b.title),
+  };
+
+function handleLabelRoute(url: URL, response: ServerResponse): boolean {
+  const [, labelId] = /^\/v1\/label\/([0-9a-f-]{36})$/.exec(url.pathname) ?? [];
+  if (!labelId) return false;
+  const label = edenLabels.byId.get(labelId);
+  if (!label) {
+    send(response, 404, { error: "Label not found" });
+    return true;
+  }
+  const typeFilter = url.searchParams.get("type") ?? "";
+  const sort = url.searchParams.get("sort") ?? "dateDesc";
+  const comparator = EDEN_LABEL_COMPARATORS[sort] ?? EDEN_LABEL_COMPARATORS.dateDesc;
+  const filtered = (
+    typeFilter === "Album" || typeFilter === "EP" || typeFilter === "Single"
+      ? label.releases.filter((release) => release.type === typeFilter)
+      : [...label.releases]
+  ).sort(comparator);
+  const limit = limitOf(url.searchParams, 100);
+  const offset = Math.max(0, Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0);
+  send(response, 200, {
+    id: label.id,
+    name: label.name,
+    type: label.type,
+    country: label.country,
+    disambiguation: label.disambiguation,
+    aliases: label.aliases,
+    links: label.links,
+    releaseCount: label.releases.length,
+    filteredCount: filtered.length,
+    offset,
+    limit,
+    listeners: label.listeners,
+    releases: filtered.slice(offset, offset + limit),
+  });
+  return true;
+}
+
+function handleEditorial(url: URL, response: ServerResponse): boolean {
+  if (url.pathname === "/v1/editorial") {
+    send(response, 200, playlistPools.editorial);
+    return true;
+  }
+  if (url.pathname.startsWith("/v1/editorial/")) {
+    const edition = playlistPools.editions.get(url.pathname.slice("/v1/editorial/".length));
+    if (edition) send(response, 200, { ...edition, description: "", relatedIds: [] });
+    else send(response, 404, { error: "Editorial playlist not found" });
+    return true;
+  }
+  if (url.pathname.startsWith("/v1/editorial-artists/")) {
+    const prefix = url.pathname.slice("/v1/editorial-artists/".length);
+    send(response, 200, { artists: playlistPools.membership.get(prefix) ?? {} });
+    return true;
+  }
+  return false;
+}
+
+function handlePlaylistPools(url: URL, response: ServerResponse): boolean {
+  if (handleEditorial(url, response)) return true;
+  if (url.pathname === "/v1/playlists") {
+    send(response, 200, { genres: playlistPools.genres, playlists: playlistPools.playlists });
+    return true;
+  }
+  if (url.pathname.startsWith("/v1/playlists/")) {
+    const edition = playlistPools.editions.get(url.pathname.slice("/v1/playlists/".length));
+    if (edition) send(response, 200, edition);
+    else send(response, 404, { error: "Playlist not found" });
+    return true;
+  }
+  if (url.pathname.startsWith("/v1/playlist-artists/")) {
+    const prefix = url.pathname.slice("/v1/playlist-artists/".length);
+    send(response, 200, { artists: playlistPools.membership.get(prefix) ?? {} });
+    return true;
+  }
+  if (url.pathname.startsWith("/v1/playlist-pools/")) {
+    const pool = playlistPools.pools.get(url.pathname.slice("/v1/playlist-pools/".length));
+    if (pool) send(response, 200, pool);
+    else send(response, 404, { error: "Playlist pool not found" });
+    return true;
+  }
+  return false;
+}
+
+function chartResults(kind: string) {
+  if (kind === "songs")
+    return music.hits.slice(0, 100).map((track) => ({
+      id: String(track.number),
+      name: track.title,
+      durationMs: track.durationMs,
+      artistName: track.artist.name,
+      artistId: String(track.artist.number),
+      artworkUrl100: track.album.cover ?? "",
+      releaseDate: releaseDate(track.album),
+      genres: track.artist.genres.slice(0, 2).map((name) => ({ name })),
+    }));
+  return music.popular
+    .flatMap((artist) =>
+      artist.albums.slice(0, 1).map((album) => ({
+        id: String(album.number),
+        name: album.title,
+        artistName: artist.name,
+        artistId: String(artist.number),
+        artworkUrl100: album.cover ?? "",
+        releaseDate: releaseDate(album),
+        genres: artist.genres.slice(0, 2).map((name) => ({ name })),
+      })),
+    )
+    .slice(0, 100);
+}
+
+function handleChartRoute(url: URL, response: ServerResponse) {
+  const kind = /^\/v1\/charts\/[a-z]{2}\/(songs|albums)$/.exec(url.pathname)?.[1];
+  if (!kind) return false;
+  send(response, 200, { feed: { results: chartResults(kind) } });
+  return true;
 }
 
 function handleCatalogueInfoRoute(url: URL, response: ServerResponse): boolean {
@@ -375,6 +620,14 @@ function handleCatalogueInfoRoute(url: URL, response: ServerResponse): boolean {
   }
   if (url.pathname === "/v1/genres") {
     send(response, 200, { genres: genres.index });
+    return true;
+  }
+  if (url.pathname === "/v1/shows") {
+    const id = url.searchParams.get("artist");
+    const artists = id
+      ? music.popular.filter((artist) => artist.id === id)
+      : music.popular.slice(0, 24);
+    send(response, 200, { shows: artists.flatMap(tourFor) });
     return true;
   }
   if (url.pathname === "/v1/ids") {
@@ -402,6 +655,7 @@ function handleCatalogueInfoRoute(url: URL, response: ServerResponse): boolean {
     });
     return true;
   }
+  if (handleLabelRoute(url, response)) return true;
   const [, rawSlug] = /^\/v1\/genre\/([^/]+)$/.exec(url.pathname) ?? [];
   if (!rawSlug) return false;
   const genre = genres.bySlug.get(decodeURIComponent(rawSlug));
@@ -410,16 +664,34 @@ function handleCatalogueInfoRoute(url: URL, response: ServerResponse): boolean {
   return true;
 }
 
+const routes = [
+  handleEntityLookup,
+  handlePlaylistPools,
+  handleChartRoute,
+  handleCatalogueInfoRoute,
+  handleSearchRoute,
+];
+
 createServer((request, response) => {
   const url = new URL(request.url ?? "/", "http://eden");
-  if (handleEntityLookup(url, response)) return;
-  if (handleCatalogueInfoRoute(url, response)) return;
-  if (handleSearchRoute(url, response)) return;
+  const fault = readFault();
+  if (url.pathname !== "/health") {
+    if (fault === "metadata") return send(response, 503, { error: "Eden metadata is unavailable" });
+    if (fault === "rate-limit") {
+      response.setHeader("Retry-After", "2");
+      return send(response, 429, { error: "Eden rate limit" });
+    }
+  }
+  const [, recordingId] = /^\/v1\/recording\/([0-9a-f-]{36})\/similar$/.exec(url.pathname) ?? [];
+  if (recordingId) {
+    return send(response, 200, { tracks: relatedTracks(music, recordingId) });
+  }
+  if (routes.some((handle) => handle(url, response))) return;
   if (url.pathname === "/health") {
     return send(response, 200, { artists: catalogue.artists.size, albums: catalogue.albums.size });
   }
   send(response, 404, { error: "Unknown path" });
-}).listen(port, () => {
+}).listen(port, process.env.EDEN_PORT_METADATA ? "127.0.0.1" : undefined, () => {
   console.log(
     `Eden metadata: ${catalogue.artists.size} artists, ${catalogue.albums.size} albums on :${port}`,
   );

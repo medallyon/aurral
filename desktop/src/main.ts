@@ -6,6 +6,7 @@ import {
   Menu,
   nativeImage,
   nativeTheme,
+  net,
   powerMonitor,
   screen,
   session,
@@ -33,9 +34,17 @@ import {
   type NowPlaying,
   type ServerProbe,
 } from "../../lib/desktop.ts";
+import { DEEZER_DOMAINS, headersForHost } from "../../lib/deezer.ts";
 import { isRecord } from "../../lib/isRecord.ts";
 import { releaseChannel, versionLabel } from "../../lib/release-version.ts";
 import { APP_URL, handleAppProtocol, registerAppScheme } from "./appProtocol.ts";
+import {
+  buildDiscordActivity,
+  isDiscordArtworkUrl,
+  type DiscordActivity,
+} from "./discordActivity.ts";
+import { DiscordArtwork } from "./discordArtwork.ts";
+import { DISCORD_APPLICATION_ID, DiscordPresence } from "./discordPresence.ts";
 import {
   nextRendererReloadDelay,
   stopChildProcessesBeforeExit,
@@ -55,8 +64,10 @@ import {
   renderStartupRecoveryHtml,
   startupRecoveryDataUrl,
 } from "./startupRecovery.ts";
+import { createTrayPlayer } from "./trayPlayer.ts";
 import { createUpdates } from "./updates.ts";
 import { clearStaleGpuCaches } from "./userDataCache.ts";
+import { trackLabel, windowTitle } from "./windowTitle.ts";
 
 const HUB_ORIGIN = process.env.AURRAL_HUB_ORIGIN ?? "https://aurral.org";
 const RELEASE_HIDDEN_AFTER_MS = 10 * 60_000;
@@ -137,7 +148,9 @@ const probe = async (address: string, timeoutMs?: number): Promise<ServerProbe |
     typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
       ? Math.min(Math.max(timeoutMs, 200), PROBE_TIMEOUT_MS)
       : PROBE_TIMEOUT_MS;
-  const response = await fetch(url, { signal: AbortSignal.timeout(ms) }).catch(() => null);
+  const response = await net
+    .fetch(url.toString(), { signal: AbortSignal.timeout(ms) })
+    .catch(() => null);
   if (!response?.ok) return null;
   return parseServerProbe(await response.json().catch(() => null));
 };
@@ -173,16 +186,46 @@ const requestLocalServer = async (request: unknown): Promise<LocalResponse | nul
   };
 };
 
-const parseNowPlaying = (value: unknown): NowPlaying =>
-  isRecord(value) &&
-  typeof value.title === "string" &&
-  typeof value.artist === "string" &&
-  typeof value.playing === "boolean"
-    ? { title: value.title, artist: value.artist, playing: value.playing }
-    : null;
+const optionalNowPlayingText = (value: unknown) =>
+  typeof value === "string" && value.trim() ? value.trim() : undefined;
 
-const trayLabel = ({ title, artist }: { title: string; artist: string }) => {
-  const label = artist ? `${title} · ${artist}` : title;
+const optionalNowPlayingMs = (value: unknown) =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
+
+const parseNowPlaying = (value: unknown): NowPlaying => {
+  if (
+    !isRecord(value) ||
+    typeof value.title !== "string" ||
+    typeof value.artist !== "string" ||
+    typeof value.playing !== "boolean"
+  ) {
+    return null;
+  }
+  const album = optionalNowPlayingText(value.album);
+  const artwork = optionalNowPlayingText(value.artwork);
+  const positionMs = optionalNowPlayingMs(value.positionMs);
+  const durationMs = optionalNowPlayingMs(value.durationMs);
+  return {
+    title: value.title,
+    artist: value.artist,
+    playing: value.playing,
+    ...(album && { album }),
+    ...(artwork && { artwork }),
+    ...(positionMs !== undefined && { positionMs }),
+    ...(durationMs !== undefined && { durationMs }),
+  };
+};
+
+const sameNowPlaying = (left: NowPlaying, right: NowPlaying) =>
+  left === right ||
+  (left !== null &&
+    right !== null &&
+    left.title === right.title &&
+    left.artist === right.artist &&
+    left.playing === right.playing);
+
+const trayLabel = (track: NonNullable<NowPlaying>) => {
+  const label = trackLabel(track);
   return label.length > 48 ? `${label.slice(0, 47)}…` : label;
 };
 
@@ -325,12 +368,59 @@ function start() {
   let window: BrowserWindow | null = null;
   let tray: Tray | null = null;
   let nowPlaying: NowPlaying = null;
+  let nowPlayingAt = 0;
   let releaseTimer: NodeJS.Timeout | null = null;
   let closedToTray = false;
   let quitPhase: "running" | "stopping" | "allowed" = "running";
   let quitStartedAt = 0;
   let startupSucceeded = false;
   let recoveryContext: { reason: string; detail?: string } | null = null;
+  const discord = new DiscordPresence({ clientId: DISCORD_APPLICATION_ID });
+  const discordArtwork = new DiscordArtwork();
+  let discordActivity: DiscordActivity | null = null;
+  let discordTimer: NodeJS.Timeout | null = null;
+
+  const refreshDiscord = () => {
+    if (!settings.get().discordPresence) {
+      discordActivity = null;
+      return;
+    }
+    const track = nowPlaying;
+    let cover: string | undefined;
+    if (track) {
+      if (isDiscordArtworkUrl(track.artwork)) {
+        cover = track.artwork ?? undefined;
+      } else {
+        cover = discordArtwork.get(
+          {
+            title: track.title,
+            artist: track.artist,
+            ...(track.album && { album: track.album }),
+          },
+          () => refreshDiscord(),
+        );
+      }
+    }
+    discordActivity = buildDiscordActivity(track, cover, nowPlayingAt || Date.now());
+    void discord.update(discordActivity);
+  };
+
+  const retryDiscord = () => {
+    if (discordActivity) void discord.update(discordActivity);
+  };
+
+  const applyDiscordSettings = () => {
+    if (discordTimer) clearInterval(discordTimer);
+    discordTimer = null;
+    if (!settings.get().discordPresence) {
+      discordActivity = null;
+      discord.disconnect();
+      return;
+    }
+    refreshDiscord();
+    discordTimer = setInterval(retryDiscord, 10_000);
+    discordTimer.unref();
+  };
 
   const syncMacWindowButtons = (target: BrowserWindow) => {
     if (!isMac || target.isDestroyed() || target.isFullScreen()) return;
@@ -374,11 +464,19 @@ function start() {
   const scheduleRelease = () => {
     cancelRelease();
     const current = window;
-    if (!current || !closedToTray || current.webContents.isCurrentlyAudible()) return;
+    if (
+      !current ||
+      !closedToTray ||
+      trayPlayer.active() ||
+      current.webContents.isCurrentlyAudible()
+    )
+      return;
     releaseTimer = setTimeout(() => {
       if (!current.webContents.isCurrentlyAudible()) current.destroy();
     }, RELEASE_HIDDEN_AFTER_MS);
   };
+
+  const trayPlayer = createTrayPlayer(() => showWindow(), scheduleRelease);
 
   const createWindow = (show: boolean) => {
     const bounds = settings.windowBounds();
@@ -387,7 +485,7 @@ function start() {
       minWidth: 360,
       minHeight: 560,
       show: false,
-      title: "Aurral",
+      title: windowTitle(null),
       backgroundColor: "#000000",
       autoHideMenuBar: true,
       ...titleBar,
@@ -401,10 +499,8 @@ function start() {
     });
     window = created;
     const { webContents } = created;
-    webContents.setWindowOpenHandler(({ url }) => {
-      openExternal(url);
-      return { action: "deny" };
-    });
+    created.on("page-title-updated", (event) => event.preventDefault());
+    trayPlayer.attach(webContents, openExternal);
     webContents.on("will-navigate", (event, url) => {
       const recoveryAction = parseRecoveryAction(url);
       if (recoveryAction) {
@@ -501,6 +597,11 @@ function start() {
       saveWindowState();
       if (quitPhase !== "running") return;
       event.preventDefault();
+      if (!settings.get().closeToTray) {
+        // Electron can cancel a synchronous quit along with this close event.
+        setImmediate(() => app.quit());
+        return;
+      }
       closedToTray = true;
       created.hide();
       if (isMac) app.dock?.hide();
@@ -513,7 +614,9 @@ function start() {
       if (window !== created) return;
       window = null;
       nowPlaying = null;
+      nowPlayingAt = 0;
       refreshTray();
+      refreshDiscord();
     });
     void created.loadURL(APP_URL);
     return created;
@@ -521,6 +624,7 @@ function start() {
 
   const showWindow = () => {
     if (quitPhase !== "running") return;
+    trayPlayer.close();
     closedToTray = false;
     cancelRelease();
     if (isMac) void app.dock?.show();
@@ -535,8 +639,15 @@ function start() {
 
   const sendMedia = (command: MediaCommand) => emit("media:command", command);
 
-  const refreshTray = () => {
-    if (!tray) return;
+  const togglePlayer = () => {
+    if (!tray || quitPhase !== "running") return;
+    if (!window) closedToTray = true;
+    const target = window ?? createWindow(false);
+    trayPlayer.toggle(target.webContents, tray.getBounds());
+    scheduleRelease();
+  };
+
+  const trayMenu = () => {
     const state = server.state().status;
     const serverRuns = state === "running" || state === "starting";
     const playback: MenuItemConstructorOptions[] = nowPlaying
@@ -548,17 +659,20 @@ function start() {
           { label: "Previous", click: () => sendMedia("previous") },
         ]
       : [];
-    tray.setContextMenu(
-      Menu.buildFromTemplate([
-        { label: "Open Aurral", click: showWindow },
-        ...playback,
-        { type: "separator" },
-        {
-          label: serverRuns ? "Quit Aurral and stop the server" : "Quit Aurral",
-          click: () => app.quit(),
-        },
-      ]),
-    );
+    return Menu.buildFromTemplate([
+      { label: "Mini player", click: togglePlayer },
+      { label: "Open Aurral", click: showWindow },
+      ...playback,
+      { type: "separator" },
+      {
+        label: serverRuns ? "Quit Aurral and stop the server" : "Quit Aurral",
+        click: () => app.quit(),
+      },
+    ]);
+  };
+
+  const refreshTray = () => {
+    if (!isMac) tray?.setContextMenu(trayMenu());
   };
 
   const createTray = () => {
@@ -566,7 +680,8 @@ function start() {
     if (isMac) icon.setTemplateImage(true);
     tray = new Tray(icon);
     tray.setToolTip("Aurral");
-    if (!isMac) tray.on("click", showWindow);
+    tray.on("click", togglePlayer);
+    if (isMac) tray.on("right-click", () => tray?.popUpContextMenu(trayMenu()));
     refreshTray();
   };
 
@@ -678,17 +793,20 @@ function start() {
   const updateSettings = (patch: unknown) => {
     if (!isRecord(patch)) return settings.get();
     const before = settings.get();
-    const flag = (key: "shareOnNetwork" | "openAtLogin") =>
+    const flag = (key: "shareOnNetwork" | "openAtLogin" | "discordPresence" | "closeToTray") =>
       typeof patch[key] === "boolean" ? patch[key] : before[key];
     const next = settings.update({
       shareOnNetwork: flag("shareOnNetwork"),
       openAtLogin: flag("openAtLogin"),
+      discordPresence: flag("discordPresence"),
+      closeToTray: flag("closeToTray"),
       updateChannel:
         patch.updateChannel === "stable" || patch.updateChannel === "nightly"
           ? patch.updateChannel
           : before.updateChannel,
     });
     if (next.openAtLogin !== before.openAtLogin) applyOpenAtLogin(next.openAtLogin);
+    if (next.discordPresence !== before.discordPresence) applyDiscordSettings();
     if (next.updateChannel !== before.updateChannel) void updates.setChannel(next.updateChannel);
     if (next.shareOnNetwork !== before.shareOnNetwork && server.state().status !== "off") {
       void server.restart(next.shareOnNetwork);
@@ -711,6 +829,12 @@ function start() {
   };
 
   const handlers: Handlers = {
+    "file:download": (url) => {
+      if (typeof url !== "string" || !["http:", "https:"].includes(new URL(url).protocol)) {
+        throw new Error("Invalid download URL");
+      }
+      window?.webContents.downloadURL(url);
+    },
     "app:info": () => ({
       version: aurralVersion ?? app.getVersion(),
       dataDir,
@@ -757,11 +881,37 @@ function start() {
     });
   }
 
+  ipcMain.on("tray:ready", (event, value: unknown) => {
+    if (fromApp(event)) trayPlayer.ready(event.sender, value === true);
+  });
+  ipcMain.on("tray:resize", (event, height: unknown) => {
+    if (fromApp(event) && typeof height === "number") trayPlayer.resize(height);
+  });
+  ipcMain.on("tray:showApp", (event) => {
+    if (fromApp(event)) showWindow();
+  });
+  ipcMain.on("tray:quit", (event) => {
+    if (fromApp(event) && trayPlayer.active()) app.quit();
+  });
+
   ipcMain.on("nowPlaying:set", (event, value: unknown) => {
     if (!fromApp(event)) return;
-    nowPlaying = parseNowPlaying(value);
-    refreshTray();
+    const previous = nowPlaying;
+    const next = parseNowPlaying(value);
+    nowPlaying = next;
+    nowPlayingAt = next ? Date.now() : 0;
+    if (!sameNowPlaying(previous, next)) {
+      refreshTray();
+      window?.setTitle(windowTitle(next));
+    }
+    refreshDiscord();
   });
+
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: DEEZER_DOMAINS.map((domain) => `*://*.${domain}/*`) },
+    ({ url, requestHeaders }, callback) =>
+      callback({ requestHeaders: headersForHost(new URL(url).hostname, requestHeaders) }),
+  );
 
   session.defaultSession.setPermissionRequestHandler((_contents, permission, callback) =>
     callback(ALLOWED_PERMISSIONS.has(permission)),
@@ -858,9 +1008,16 @@ function start() {
   );
 
   app.on("second-instance", showWindow);
-  app.on("activate", showWindow);
+  app.on("activate", () => {
+    if (!trayPlayer.active()) showWindow();
+  });
   app.on("window-all-closed", () => {});
   app.on("before-quit", (event) => {
+    if (discordTimer) {
+      clearInterval(discordTimer);
+      discordTimer = null;
+    }
+    discord.disconnect();
     if (quitPhase === "allowed") return;
     if (server.state().status === "off") {
       quitPhase = "allowed";
@@ -888,6 +1045,7 @@ function start() {
     if (currentSettings.openAtLogin && isLinux) applyOpenAtLogin(true);
     nativeTheme.themeSource = "dark";
     createTray();
+    applyDiscordSettings();
     if (!startedHidden()) createWindow(true);
     else if (isMac) app.dock?.hide();
     if (!useMacSelfReplace) {

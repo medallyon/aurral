@@ -1,7 +1,8 @@
+import { audioAnalysisEnabled } from "../../config/constants.ts";
+import { hasPermission } from "../../../lib/permissions.ts";
 import { getPlaylistArtworkRevisions } from "../playlistArtworkState.ts";
-import { staticPlaylistJobs } from "./playlistJobs.ts";
+import { staticPlaylistJobs, staticPlaylistStatusCounts } from "./playlistJobs.ts";
 import { downloadTracker } from "../downloadJobs/downloadTracker.ts";
-import type { DownloadJob } from "../downloadJobs/downloadTracker.ts";
 import { downloadWorker } from "../downloadJobs/downloadWorker.ts";
 import {
   getDownloadOwnerStatus,
@@ -17,16 +18,21 @@ import { playlistOperationQueue } from "./playlistOperationQueue.ts";
 import { getPlaylistOperationWorkerStatus } from "./playlistOperationWorker.ts";
 import { getDownloadClient } from "../download/downloadClientSettings.ts";
 import { userOps } from "../../db/helpers/index.ts";
-import { getDatabaseRevision } from "../../config/db-sqlite.ts";
+import { db, getDatabaseRevision, getLibraryExportRevision } from "../../config/db-sqlite.ts";
 import type { RequestUser } from "../../middleware/requestUser.ts";
 
-type MembershipSummary = {
-  trackIdentities: Set<string>;
-  coreIdentities: Set<string>;
-  trackEntries: ReturnType<typeof collectPlaylistTrackEntries>;
-};
-const membershipCache = new Map<string, MembershipSummary>();
-const MEMBERSHIP_CACHE_LIMIT = 128;
+const membershipCache = new Map<string, Map<string, string | null>>();
+const MAX_MEMBERSHIP_ENTRIES = 100_000;
+let membershipEntries = 0;
+let membershipLibraryRevision: number | null = null;
+
+function clearMembershipCache() {
+  membershipCache.clear();
+  membershipEntries = 0;
+}
+
+const staticPlaylistStatsCache = new Map<string, ReturnType<typeof aggregateStats>>();
+const STATS_CACHE_LIMIT = 128;
 let cachedPlaylistRevision: number | null = null;
 let cachedJobRevision: ReturnType<typeof downloadTracker.getRevision> | null = null;
 let cachedDatabaseRevision: string | null = null;
@@ -35,7 +41,8 @@ let cacheCleanupTimer: ReturnType<typeof setTimeout> | null = null;
 export function clearPlaylistStatusCache() {
   if (cacheCleanupTimer) clearTimeout(cacheCleanupTimer);
   cacheCleanupTimer = null;
-  membershipCache.clear();
+  clearMembershipCache();
+  staticPlaylistStatsCache.clear();
   cachedPlaylistRevision = null;
   cachedJobRevision = null;
   cachedDatabaseRevision = null;
@@ -50,7 +57,8 @@ function refreshMembershipCache() {
     invalidateFlowPlaylistConfigCache();
   }
   if (playlistRevision !== cachedPlaylistRevision || revision !== cachedJobRevision) {
-    membershipCache.clear();
+    clearMembershipCache();
+    staticPlaylistStatsCache.clear();
   }
   cachedPlaylistRevision = playlistRevision;
   cachedJobRevision = revision;
@@ -60,21 +68,24 @@ function refreshMembershipCache() {
 const coreIdentity = (identity: string) => identity.split("\u0001", 2).join("\u0001");
 
 function getMembershipSummary(playlist: StaticPlaylist) {
-  let summary = membershipCache.get(playlist.id);
-  if (!summary) {
-    const jobs = staticPlaylistJobs(playlist);
-    const identities = collectPlaylistTrackIdentities(playlist, jobs);
-    summary = {
-      trackIdentities: new Set(identities),
-      coreIdentities: new Set(identities.map(coreIdentity)),
-      trackEntries: collectPlaylistTrackEntries(jobs),
-    };
+  const cached = membershipCache.get(playlist.id);
+  if (cached) return cached;
+  const summary = new Map<string, string | null>();
+  // The picker takes the first job for an artist and title, even across albums.
+  for (const job of staticPlaylistJobs(playlist)) {
+    const key = coreIdentity(buildPlaylistTrackIdentity(job));
+    if (!summary.has(key)) summary.set(key, job.id);
   }
-  membershipCache.delete(playlist.id);
-  membershipCache.set(playlist.id, summary);
-  if (membershipCache.size > MEMBERSHIP_CACHE_LIMIT) {
-    const oldestKey = membershipCache.keys().next().value;
-    if (oldestKey !== undefined) membershipCache.delete(oldestKey);
+  for (const track of playlist.tracks) {
+    const key = coreIdentity(buildPlaylistTrackIdentity(track));
+    if (!summary.has(key)) summary.set(key, null);
+  }
+  // Each lookup visits every playlist in order. Evicting earlier ones here makes
+  // the next lookup miss every time. Charge one entry even for an empty playlist.
+  const cost = summary.size + 1;
+  if (membershipEntries + cost <= MAX_MEMBERSHIP_ENTRIES) {
+    membershipCache.set(playlist.id, summary);
+    membershipEntries += cost;
   }
   return summary;
 }
@@ -87,16 +98,18 @@ export function getPlaylistsContainingTrack(
   const core = coreIdentity(identity);
   if (core.split("\u0001").some((part) => !part)) return [];
   refreshMembershipCache();
+  // Direct Library tracks only have a playable job while the file is available.
+  const revision = getLibraryExportRevision();
+  if (revision !== membershipLibraryRevision) {
+    clearMembershipCache();
+    membershipLibraryRevision = revision;
+  }
   const playlists = user
-    ? flowPlaylistConfig.getStaticPlaylistsListedForUser(user)
+    ? flowPlaylistConfig.getListedStaticPlaylists(user)
     : flowPlaylistConfig.getStaticPlaylists();
   return playlists.flatMap((playlist) => {
-    const summary = getMembershipSummary(playlist);
-    if (!summary.trackIdentities.has(identity) && !summary.coreIdentities.has(core)) return [];
-    const job = summary.trackEntries.find(
-      (entry) => entry.identity === identity || coreIdentity(entry.identity) === core,
-    );
-    return [{ id: playlist.id, jobId: job?.id ?? null }];
+    const jobId = getMembershipSummary(playlist).get(core);
+    return jobId === undefined ? [] : [{ id: playlist.id, jobId }];
   });
 }
 
@@ -165,50 +178,20 @@ function aggregateStats(
   return base;
 }
 
-function staticPlaylistStats(playlist: StaticPlaylist) {
-  const counts: Record<string, number> = {};
-  for (const job of staticPlaylistJobs(playlist))
-    counts[job.status] = (counts[job.status] ?? 0) + 1;
-  return aggregateStats({ [playlist.id]: counts }, [playlist.id]);
-}
-
-function collectPlaylistTrackIdentities(playlist: StaticPlaylist, jobs: DownloadJob[]) {
-  const playlistId = String(playlist.id || "");
-  if (!playlistId) return [];
-  const seen = new Set<string>();
-  const identities: string[] = [];
-  const addIdentity = (track: Parameters<typeof buildPlaylistTrackIdentity>[0]) => {
-    const identity = buildPlaylistTrackIdentity(track);
-    if (!identity || seen.has(identity)) return;
-    seen.add(identity);
-    identities.push(identity);
-  };
-  for (const job of jobs) {
-    addIdentity(job);
-  }
-  for (const track of Array.isArray(playlist.tracks) ? playlist.tracks : []) {
-    addIdentity(track);
-  }
-  return identities;
-}
-
-function collectPlaylistTrackEntries(jobs: DownloadJob[]) {
-  return jobs
-    .filter((job) =>
-      [
-        job.artistName,
-        job.trackName,
-        job.albumName,
-        job.artistMbid,
-        job.albumMbid,
-        job.trackMbid,
-        job.releaseYear,
-      ].some((value) => String(value ?? "").trim()),
-    )
-    .map((job) => ({
-      id: job.id,
-      identity: buildPlaylistTrackIdentity(job),
-    }));
+function staticPlaylistsStatsMap(playlists: readonly StaticPlaylist[]) {
+  const uncached = playlists.filter((playlist) => !staticPlaylistStatsCache.has(playlist.id));
+  const countsById = staticPlaylistStatusCounts(uncached);
+  const result = Object.fromEntries(
+    playlists.map(({ id }) => {
+      const cached = staticPlaylistStatsCache.get(id);
+      if (cached) return [id, cached];
+      const stats = aggregateStats({ [id]: countsById.get(id) }, [id]);
+      staticPlaylistStatsCache.set(id, stats);
+      return [id, stats];
+    }),
+  );
+  if (staticPlaylistStatsCache.size > STATS_CACHE_LIMIT) staticPlaylistStatsCache.clear();
+  return result;
 }
 
 function buildOwnerMap(
@@ -225,14 +208,7 @@ function buildOwnerMap(
       ownerIds.add(ownerUserId);
     }
   }
-  const ownerMap = new Map<number, string>();
-  for (const ownerUserId of ownerIds) {
-    const owner = userOps.getUserById(ownerUserId);
-    if (owner?.username) {
-      ownerMap.set(ownerUserId, owner.username);
-    }
-  }
-  return ownerMap;
+  return userOps.getUsernamesByIds([...ownerIds]);
 }
 
 function formatStaticPlaylistImportSource(importSource: StaticPlaylist["importSource"]) {
@@ -257,6 +233,7 @@ function summarizeStaticPlaylist(
   return {
     id: playlist.id,
     name: playlist.name,
+    ...(playlist.description && { description: playlist.description }),
     ownerUserId: playlist.ownerUserId ?? null,
     ...(playlist.memberUserIds && { members: listPlaylistMembers(playlist) }),
     sourceName: playlist.sourceName,
@@ -267,6 +244,9 @@ function summarizeStaticPlaylist(
     trackCount: Math.max(jobTotal, Number(playlist.trackCount || 0)),
     recordHistory: playlist.recordHistory !== false,
     showTrackAvailability: playlist.showTrackAvailability === true,
+    ...((audioAnalysisEnabled || playlist.smartOrganize) && {
+      smartOrganize: playlist.smartOrganize,
+    }),
     importSource: formatStaticPlaylistImportSource(playlist.importSource),
   };
 }
@@ -368,26 +348,44 @@ function buildOperationQueueSummary(
   };
 }
 
+const libraryReviews = db.prepare<[number], { count: number }>(`
+  SELECT count(*) AS count FROM download_jobs j
+  JOIN aurral_history h ON h.id='aurral-track_download-'||j.id
+  WHERE j.status='blocked' AND j.owner_id='library' AND h.metadata->>'$.userId'=?
+`);
+
+function reviewCounts(user: RequestUser | null, blocked: number, library: number) {
+  const reviewCount = blocked + library;
+  if (user && !hasPermission(user, "addAlbum")) return { reviewCount, reviewableCount: 0 };
+  const reviewableCount =
+    user && user.role !== "admin" && library
+      ? blocked + (libraryReviews.get(user.id)?.count ?? 0)
+      : reviewCount;
+  return { reviewCount, reviewableCount };
+}
+
 export function getPlaylistStatusSnapshot({ user = null }: { user?: RequestUser | null } = {}) {
   refreshMembershipCache();
   if (cacheCleanupTimer) clearTimeout(cacheCleanupTimer);
   cacheCleanupTimer = setTimeout(clearPlaylistStatusCache, 60000);
   cacheCleanupTimer.unref();
+  const statsSummary = downloadTracker.getStatsSummary();
   const workerStatus: ReturnType<typeof downloadWorker.getStatus> & {
     operationWorker?: DownloadOwnerStatus["operationWorker"];
-  } = downloadWorker.getStatus();
-  const flows = user
-    ? flowPlaylistConfig.getFlowsListedForUser(user)
-    : flowPlaylistConfig.getFlows();
+  } = downloadWorker.getStatus(statsSummary.totals);
+  const flows = user ? flowPlaylistConfig.getListedFlows(user) : flowPlaylistConfig.getFlows();
   const rawStaticPlaylists = user
-    ? flowPlaylistConfig.getStaticPlaylistsListedForUser(user)
+    ? flowPlaylistConfig.getStaticPlaylistsForUser(user)
     : flowPlaylistConfig.getStaticPlaylists();
   const flowIds = flows.map((flow) => flow.id);
   const staticPlaylistIds = rawStaticPlaylists.map((playlist) => playlist.id);
-  const scopedStats = downloadTracker.getStatsByPlaylistType([...flowIds, "library"]);
-  const staticPlaylistStatsById = Object.fromEntries(
-    rawStaticPlaylists.map((playlist) => [playlist.id, staticPlaylistStats(playlist)]),
+  const scopedStats = Object.fromEntries(
+    [...flowIds, "library"].map((playlistType) => [
+      playlistType,
+      statsSummary.byPlaylist[playlistType] || aggregateStats({}, []),
+    ]),
   );
+  const staticPlaylistStatsById = staticPlaylistsStatsMap(rawStaticPlaylists);
   const staticPlaylists = rawStaticPlaylists.map((playlist) =>
     summarizeStaticPlaylist(playlist, staticPlaylistStatsById),
   );
@@ -405,7 +403,7 @@ export function getPlaylistStatusSnapshot({ user = null }: { user?: RequestUser 
   }));
   const stats = aggregateStats(scopedStats, flowIds);
   const staticStats = aggregateStats(staticPlaylistStatsById, staticPlaylistIds);
-  const reviewCount = stats.blocked + Number(scopedStats.library?.blocked || 0);
+  const reviews = reviewCounts(user, stats.blocked, Number(scopedStats.library?.blocked || 0));
   const operationWorker = workerStatus.operationWorker || getPlaylistOperationWorkerStatus();
   const { queueLabel, operationQueue } = buildOperationQueueSummary(operationWorker);
   const isAdmin = !user || user.role === "admin";
@@ -442,7 +440,7 @@ export function getPlaylistStatusSnapshot({ user = null }: { user?: RequestUser 
     },
     slskd: getDownloadClient("slskd").getStatus(),
     stats,
-    reviewCount,
+    ...reviews,
     flowStats,
     staticStats,
     staticPlaylistStats: staticPlaylistStatsById,

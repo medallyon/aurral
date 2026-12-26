@@ -1,5 +1,7 @@
 import type { IAudioMetadata, ICommonTagsResult, TagPatch } from "music-metadata/node";
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { chmod, chown, copyFile, realpath, rename, stat, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 
 let musicMetadataNodeReady: Promise<typeof import("music-metadata/node")> | undefined;
 const loadMusicMetadataNode = () => (musicMetadataNodeReady ??= import("music-metadata/node"));
@@ -404,11 +406,12 @@ function cleanLegacyArrayEntry(
 
 // ID3v2.3 multi-value frames from editors like Mp3tag carry raw NUL/BOM bytes in
 // common text fields, and legacy COMM/USLT frames often carry empty or malformed
-// 3-byte language codes, both of which ID3v2.4 serialization rejects.
+// 3-byte language codes. A tempo or original year that isn't a number reads as
+// NaN. ID3v2.4 serialization rejects all of them.
 function cleanLegacyCommon(common: ICommonTagsResult): TagPatch {
   const cleaned: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(common)) {
-    if (value === undefined || typeof value === "function") continue;
+    if (value === undefined || typeof value === "function" || Number.isNaN(value)) continue;
     if (typeof value === "string") {
       const clean = value.includes("\0") ? tagValues(value)[0] : value;
       if (clean !== undefined) cleaned[key] = clean;
@@ -513,10 +516,16 @@ function cleanPatchComments(comments: TagPatch["comments"]) {
 }
 
 function buildId3ReplacementPatch(source: IAudioMetadata, patch: TagPatch): TagPatch {
-  const legacyTags =
-    source.native["ID3v2.3"] ?? source.native["ID3v2.2"] ?? source.native["ID3v2.4"] ?? [];
+  // A file can carry more than one ID3 tag, such as a v2.3 tag followed by a
+  // v2.4 tag. The writer drops user-defined TXXX frames from both, so keep
+  // them from every tag the file has.
+  const id3Tags = [
+    ...(source.native["ID3v2.3"] ?? []),
+    ...(source.native["ID3v2.2"] ?? []),
+    ...(source.native["ID3v2.4"] ?? []),
+  ];
   const native: Record<string, NonNullable<TagPatch["native"]>[string]> = unmappedLegacyTxxx(
-    legacyTags,
+    id3Tags,
     patch,
   );
   const identity = readIdentity(source);
@@ -530,13 +539,52 @@ function buildId3ReplacementPatch(source: IAudioMetadata, patch: TagPatch): TagP
   return { ...cleanLegacyCommon(source.common), ...patch, ...(comments && { comments }), native };
 }
 
+// The writer refuses a file another user saved: it cannot open it for writing, or
+// cannot give its replacement the same owner. Aurral tagged such files up to 3.1.0
+// by tagging a copy it owns and moving that over the original.
+function isRefusedForOwner(error: unknown) {
+  const cause = error instanceof Error && error.cause instanceof Error ? error.cause : null;
+  if (!cause || !("syscall" in cause) || !("code" in cause)) return false;
+  const refusal = `${String(cause.syscall)} ${String(cause.code)}`;
+  return refusal === "open EACCES" || refusal === "chown EPERM";
+}
+
+async function updateAudioFile(
+  ...args: Parameters<typeof import("music-metadata/node").updateFile>
+) {
+  const { updateFile } = await loadMusicMetadataNode();
+  try {
+    await updateFile(...args);
+  } catch (error) {
+    const [filePath, patch, options] = args;
+    if (options?.dryRun || !isRefusedForOwner(error)) throw error;
+    const target = await realpath(filePath);
+    const copy = path.join(path.dirname(target), `.${randomUUID()}.tmp`);
+    try {
+      const { mode, gid } = await stat(target);
+      await copyFile(target, copy);
+      await updateFile(copy, patch, options);
+      await chown(copy, -1, gid).catch((groupError) => {
+        // Readers that only have the old group would lose the file.
+        if ((mode & 0o044) === 0o040) throw groupError;
+      });
+      await chmod(copy, mode & 0o7777);
+      await rename(copy, target);
+    } catch {
+      throw error;
+    } finally {
+      await unlink(copy).catch(() => {});
+    }
+  }
+}
+
 async function updateTags(
   filePath: string,
   metadata: IAudioMetadata,
   patch: TagPatch,
   dryRun = false,
 ) {
-  const { parseFile, updateFile, UnsupportedFormatError, UnsupportedFeatureError } =
+  const { parseFile, UnsupportedFormatError, UnsupportedFeatureError } =
     await loadMusicMetadataNode();
   try {
     const hasLegacyTag = Boolean(metadata.native["ID3v2.3"] ?? metadata.native["ID3v2.2"]);
@@ -546,12 +594,12 @@ async function updateTags(
     if (replaceTag) {
       // Actual replacement needs embedded artwork skipped during planning.
       const source = dryRun ? metadata : await parseFile(filePath);
-      await updateFile(filePath, buildId3ReplacementPatch(source, patch), {
+      await updateAudioFile(filePath, buildId3ReplacementPatch(source, patch), {
         replaceId3: true,
         dryRun,
       });
     } else {
-      await updateFile(filePath, patch, { dryRun });
+      await updateAudioFile(filePath, patch, { dryRun });
     }
   } catch (error) {
     if (error instanceof UnsupportedFormatError || error instanceof UnsupportedFeatureError)
@@ -588,7 +636,7 @@ export async function readAudioTagsForPlanning(
 }
 
 export const writeAudioCover = async (filePath: string, data: Uint8Array, format: string) =>
-  (await loadMusicMetadataNode()).updateFile(filePath, {
+  updateAudioFile(filePath, {
     picture: [{ data, format, type: "Cover (front)" }],
   });
 
@@ -786,6 +834,52 @@ function resolveTargetAlbumArtist(
   return "";
 }
 
+// Without a resolved release, keep the source edition unless the destination
+// contradicts it. An album-wide track count is not a per-disc total.
+function conflictsWithEdition(
+  current: ReturnType<typeof readFields>,
+  values: Record<string, TagFieldValue>,
+) {
+  if (current.trackTotal && positive(values.trackNumber) > current.trackTotal) return true;
+  if (current.discTotal && positive(values.discNumber) > current.discTotal) return true;
+  if (current.releaseMbid && values.releaseMbid) {
+    return current.releaseMbid.toLowerCase() !== text(values.releaseMbid).toLowerCase();
+  }
+  return (["album", "releaseGroupMbid"] as const).some(
+    (key) =>
+      current[key] && values[key] && current[key].toLowerCase() !== text(values[key]).toLowerCase(),
+  );
+}
+
+const SOURCE_EDITION_FIELDS: AudioTagField[] = [
+  "releaseMbid",
+  "releaseGroupMbid",
+  "trackTotal",
+  "discTotal",
+  "releaseTrackMbid",
+  "releaseCountry",
+  "label",
+  "media",
+  "barcode",
+  "catalogNumber",
+  "discSubtitle",
+];
+
+function fieldsToClear(
+  current: ReturnType<typeof readFields>,
+  values: Record<string, TagFieldValue>,
+  clear: AudioTagField[],
+  unresolvedEdition?: boolean,
+) {
+  if (!unresolvedEdition || !conflictsWithEdition(current, values)) return clear;
+  return [...clear, ...SOURCE_EDITION_FIELDS.filter((field) => isEmpty(values[field]))];
+}
+
+export type AudioCoverPicture = {
+  data: Uint8Array;
+  format: string;
+};
+
 export async function writeAudioTags(
   filePath: string,
   values: Record<string, TagFieldValue> = {},
@@ -793,12 +887,20 @@ export async function writeAudioTags(
     fillOnly = false,
     identity = null,
     clear = [],
-  }: { fillOnly?: boolean; identity?: object | null; clear?: AudioTagField[] } = {},
+    unresolvedEdition,
+    cover = null,
+  }: {
+    fillOnly?: boolean;
+    identity?: object | null;
+    clear?: AudioTagField[];
+    unresolvedEdition?: boolean;
+    cover?: AudioCoverPicture | null;
+  } = {},
 ) {
   const metadata = await readMetadata(filePath);
   const current = readFields(metadata);
   const changes = planChanges(current, values, fillOnly);
-  for (const field of clear) {
+  for (const field of fieldsToClear(current, values, clear, unresolvedEdition)) {
     if (!isEmpty(current[field])) changes[field] = null;
   }
   const changed = Object.keys(changes).filter(isAudioTagField);
@@ -812,6 +914,9 @@ export async function writeAudioTags(
     changes.albumArtist === null,
   );
   if (identity) applyIdentityTagPatch(metadata, identity, patch);
+  if (cover) {
+    patch.picture = [{ data: cover.data, format: cover.format, type: "Cover (front)" }];
+  }
   if (Object.keys(patch).length) await updateTags(filePath, metadata, patch);
   return changed;
 }

@@ -1,7 +1,13 @@
 import fs from "fs";
 import path from "path";
 import { resolveAurralDataDir } from "../config/data-dir.ts";
-import { stripTrailingSeparators } from "./textUtils.ts";
+
+const stripTrailingSeparators = (value: unknown) => {
+  const text = String(value ?? "");
+  let end = text.length;
+  while (end > 0 && (text[end - 1] === "/" || text[end - 1] === "\\")) end -= 1;
+  return text.slice(0, end);
+};
 
 let storedDownloadFolderPath: string | null = null;
 
@@ -55,7 +61,19 @@ export function resolveDefaultDownloadRoot({ dataRoot = "/data" }: { dataRoot?: 
   return path.join(resolveAurralDataDir(), "downloads", "aurral");
 }
 
-export function getSuggestedDownloadFolderPath() {
+export function resolveDownloadRoot(explicitRoot?: string | null) {
+  const override = String(explicitRoot ?? "").trim();
+  if (override) {
+    return path.isAbsolute(override) ? override : path.resolve(process.cwd(), override);
+  }
+  const stored = getStoredDownloadFolderPath();
+  if (stored) {
+    return path.isAbsolute(stored) ? stored : path.resolve(process.cwd(), stored);
+  }
+  const envDownloadFolder = resolveEnvDownloadFolder();
+  if (envDownloadFolder) {
+    return envDownloadFolder;
+  }
   return resolveDefaultDownloadRoot();
 }
 
@@ -340,7 +358,7 @@ export function listBrowseDirectory(
     }))
     .sort((left, right) => left.name.localeCompare(right.name));
 
-  const suggestedDownloadFolder = getSuggestedDownloadFolderPath();
+  const suggestedDownloadFolder = resolveDefaultDownloadRoot();
   return {
     path: pathValue,
     displayPath: formatBrowseDisplayPath(pathValue),

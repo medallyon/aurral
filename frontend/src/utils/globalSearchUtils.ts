@@ -1,32 +1,44 @@
-import { getPlaylistResultDetail, getReleaseTypeLabel } from "./searchNavigation";
-import type {
-  searchLibrary,
-  UnifiedSearchItem,
-} from "../../../backend/services/unifiedSearchService.ts";
-
-type LibrarySearchResults = ReturnType<typeof searchLibrary>;
-type LibrarySearchItem =
-  | LibrarySearchResults["artists"][number]
-  | LibrarySearchResults["albums"][number]
-  | LibrarySearchResults["tracks"][number]
-  | LibrarySearchResults["playlists"][number];
-
-type WithMutableAlbumStatus<Item> = Item extends { type: "album" }
-  ? Omit<Item, "status"> & { status?: string }
-  : Item;
-
-export type SearchSuggestion = WithMutableAlbumStatus<UnifiedSearchItem | LibrarySearchItem>;
-export type SearchSuggestionTrack = Extract<SearchSuggestion, { type: "track" }>;
-
 export const AUTOCOMPLETE_DEBOUNCE_MS = 250;
-export const LIBRARY_AUTOCOMPLETE_DEBOUNCE_MS = 80;
 export const SUGGEST_LIMIT = 5;
 export const TAG_SUGGESTIONS_LIMIT = 8;
-export const ALBUM_PENDING_STATUSES = new Set<string | undefined>([
-  "searching",
-  "downloading",
-  "processing",
-]);
+
+const OUTSIDE_DISMISS_IGNORE_SELECTOR =
+  '[role="menu"], [role="dialog"], .app-toast-container, .popup-backdrop';
+
+interface OutsideElement {
+  closest: (selector: string) => unknown;
+  matches?: (selector: string) => boolean;
+}
+
+const isOutsideElement = (value: unknown): value is OutsideElement =>
+  value !== null &&
+  typeof value === "object" &&
+  "closest" in value &&
+  typeof value.closest === "function";
+
+interface MatchableElement {
+  matches: (selector: string) => boolean;
+}
+
+const isMatchableElement = (value: unknown): value is MatchableElement =>
+  value !== null &&
+  typeof value === "object" &&
+  "matches" in value &&
+  typeof value.matches === "function";
+
+const matchesIgnoreSelector = (value: unknown) =>
+  isMatchableElement(value) && Boolean(value.matches(OUTSIDE_DISMISS_IGNORE_SELECTOR));
+
+export function isOutsideSearchEvent(
+  event: { target: EventTarget | null; composedPath?: () => EventTarget[] },
+  container: EventTarget | null,
+) {
+  if (!container || !isOutsideElement(event.target)) return false;
+  const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+  if (path.includes(container)) return false;
+  if (path.some(matchesIgnoreSelector)) return false;
+  return !event.target.closest(OUTSIDE_DISMISS_IGNORE_SELECTOR);
+}
 
 export function isEditableTarget(target: EventTarget | null) {
   if (!(target instanceof HTMLElement)) return false;
@@ -35,59 +47,12 @@ export function isEditableTarget(target: EventTarget | null) {
   return ["input", "textarea", "select"].includes(tagName);
 }
 
-export function getSuggestionTitle(item: SearchSuggestion | null | undefined) {
-  if (!item) return "";
-  if (item.type === "artist" || item.type === "playlist") return item.name || "";
-  return item.title || "";
-}
+type SearchKey = Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">;
 
-export function getSuggestionMeta(item: SearchSuggestion | null | undefined) {
-  if (!item) return null;
-  if (item.type === "artist") return "Artist";
-  if (item.type === "album") {
-    const label = getReleaseTypeLabel(item);
-    return item.artistName ? `${label} · ${item.artistName}` : label;
-  }
-  if (item.type === "track") {
-    return item.artistName ? `Song · ${item.artistName}` : "Song";
-  }
-  if (item.sourceFlowId) return "Flow";
-  const detail = getPlaylistResultDetail(item);
-  return detail ? `Playlist · ${detail}` : "Playlist";
-}
-
-export function getTrackSavingKey(track: SearchSuggestionTrack | null | undefined) {
-  return String(
-    track?.id || track?.trackMbid || `${track?.artistName || ""}:${track?.title || ""}`,
-  );
-}
-
-import { isAlbumCompleteInLibrary } from "./albumAddAction";
-
-export function isSuggestionInLibrary(item: SearchSuggestion | null | undefined) {
-  if (!item) return false;
-  if (item.type === "album") {
-    return isAlbumCompleteInLibrary({ status: item.status });
-  }
-  if (item.type === "playlist") return false;
-  return item.inLibrary;
-}
-
-const normalizeOptionalDuration = (value: unknown) =>
-  value != null && Number.isFinite(Number(value)) ? Number(value) : null;
-
-export function buildTrackPlaylistPayload(track: SearchSuggestionTrack | null | undefined) {
-  if (!track || !track.artistName || !track.title) return null;
-  return {
-    artistName: track.artistName,
-    trackName: track.title,
-    albumName: track.albumTitle || "",
-    artistMbid: track.artistMbid || "",
-    albumMbid: track.albumMbid || "",
-    trackMbid: track.trackMbid || "",
-    releaseYear: track.releaseYear || null,
-    durationMs: normalizeOptionalDuration(track.durationMs),
-    reason: null,
-    artistAliases: [],
-  };
+export function opensSearch(event: SearchKey, typing: boolean, isMac: boolean) {
+  const [command, other] = isMac ? [event.metaKey, event.ctrlKey] : [event.ctrlKey, event.metaKey];
+  if (event.altKey || other) return false;
+  if (command) return !event.shiftKey && event.key.toLowerCase() === "k";
+  // Some keyboard layouts type "/" with Shift.
+  return event.key === "/" && !typing;
 }

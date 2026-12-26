@@ -2,13 +2,14 @@ import type { MouseEvent as ReactMouseEvent, ReactNode, RefObject } from "react"
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronRight, Plus, Trash2 } from "./icons";
+import { ChevronRight, Download, Plus } from "./icons";
 import type { IconComponent } from "./icons";
 import AddActionButton from "./AddActionButton";
-import { useActiveDownloads } from "../hooks/useActiveDownloads";
+import { useTrackDownload, type TrackDownloadAction } from "../hooks/useTrackDownload";
 import { DotLoader } from "./DotLoader";
 import SearchLibraryCheck from "./SearchLibraryCheck";
 import TooltipButton from "./TooltipButton";
+import { PopupBackdrop } from "./PopupBackdrop";
 import { useSubmenuPanelPosition } from "./LibraryItemMenu";
 import Tooltip from "./Tooltip";
 import type { StaticPlaylist } from "../utils/playlistStats.ts";
@@ -44,9 +45,9 @@ export type PlaylistSelection =
   | { mode: "new"; name: string }
   | { mode: "existing"; playlistId: string };
 
-export type PlaylistRemoval = { playlistId: string; jobId: string };
+type PlaylistRemoval = { playlistId: string; jobId: string };
 
-export type QueueMenuItem = {
+type QueueMenuItem = {
   id: string;
   label: string;
   icon: IconComponent;
@@ -68,6 +69,7 @@ type TrackPlaylistPickerProps = {
   defaultNewPlaylistName?: string;
   excludedPlaylistIds?: string[];
   onSelect?: (target: PlaylistSelection) => void | Promise<void>;
+  onRemove?: (removal: PlaylistRemoval) => void | Promise<void>;
 };
 
 function firstNonEmpty(...values: (string | number | null | undefined)[]) {
@@ -110,6 +112,52 @@ function useAvailablePlaylists(playlists: SharedPlaylist[], excludedPlaylistIds:
   }, [excludedPlaylistIds, playlists]);
 }
 
+function PlaylistPickerRow({
+  playlist,
+  jobId,
+  alreadyAdded,
+  saving,
+  onSelect,
+  onRemove,
+}: {
+  playlist: SharedPlaylist;
+  jobId: string | null | undefined;
+  alreadyAdded: boolean;
+  saving: boolean;
+  onSelect?: (target: PlaylistSelection) => void | Promise<void>;
+  onRemove?: (removal: PlaylistRemoval) => void | Promise<void>;
+}) {
+  const canRemove = Boolean(alreadyAdded && jobId && onRemove);
+  let tooltip: string | undefined;
+  let ariaLabel = `Add to ${playlist.name}`;
+  if (alreadyAdded) {
+    tooltip = canRemove ? `Remove from ${playlist.name}` : `Already in ${playlist.name}`;
+    ariaLabel = canRemove ? `Remove from ${playlist.name}` : `${playlist.name}, already added`;
+  }
+  return (
+    <Tooltip content={tooltip}>
+      <button
+        type="button"
+        className="artist-menu-item"
+        onClick={() => {
+          if (canRemove && jobId) {
+            void onRemove?.({ playlistId: playlist.id, jobId });
+            return;
+          }
+          void onSelect?.({ mode: "existing", playlistId: playlist.id });
+        }}
+        disabled={saving || (alreadyAdded && !canRemove)}
+        aria-label={ariaLabel}
+      >
+        <span className="artist-track-title">{playlist.name}</span>
+        {alreadyAdded ? (
+          <SearchLibraryCheck size="sm" className="artist-playlist-menu__check" />
+        ) : null}
+      </button>
+    </Tooltip>
+  );
+}
+
 export function TrackPlaylistPickerContent({
   track = null,
   playlists = [],
@@ -119,11 +167,13 @@ export function TrackPlaylistPickerContent({
   defaultNewPlaylistName = "Playlist",
   excludedPlaylistIds = [],
   onSelect,
+  onRemove,
 }: TrackPlaylistPickerProps) {
   const availablePlaylists = useAvailablePlaylists(playlists, excludedPlaylistIds);
   const { data: containing } = useQuery(
     playlistsContainingQueryOptions(normalizeTrackForSharedIdentity(track)),
   );
+  const hidden = useHiddenPlaylistTracks();
 
   if (loading) {
     return (
@@ -153,32 +203,18 @@ export function TrackPlaylistPickerContent({
       {availablePlaylists.length > 0 ? (
         <div className="artist-playlist-menu__scroll">
           {availablePlaylists.map((playlist) => {
-            const alreadyAdded = containing?.has(playlist.id) ?? false;
+            const jobId = containing?.get(playlist.id);
+            const alreadyAdded = Boolean(jobId) && !hidden.get(playlist.id)?.has(jobId ?? "");
             return (
-              <Tooltip
+              <PlaylistPickerRow
                 key={playlist.id}
-                content={alreadyAdded ? `Already in ${playlist.name}` : undefined}
-              >
-                <button
-                  type="button"
-                  className="artist-menu-item"
-                  onClick={() =>
-                    onSelect?.({
-                      mode: "existing",
-                      playlistId: playlist.id,
-                    })
-                  }
-                  disabled={saving || alreadyAdded}
-                  aria-label={
-                    alreadyAdded ? `${playlist.name}, already added` : `Add to ${playlist.name}`
-                  }
-                >
-                  <span className="artist-track-title">{playlist.name}</span>
-                  {alreadyAdded ? (
-                    <SearchLibraryCheck size="sm" className="artist-playlist-menu__check" />
-                  ) : null}
-                </button>
-              </Tooltip>
+                playlist={playlist}
+                jobId={jobId}
+                alreadyAdded={alreadyAdded}
+                saving={saving}
+                onSelect={onSelect}
+                onRemove={onRemove}
+              />
             );
           })}
         </div>
@@ -210,7 +246,7 @@ const SUBMENU_DEFAULTS = {
   isOpen: false,
 };
 
-export function TrackPlaylistSubmenu(rawProps: TrackPlaylistSubmenuProps) {
+function TrackPlaylistSubmenu(rawProps: TrackPlaylistSubmenuProps) {
   const {
     label,
     icon: Icon,
@@ -286,95 +322,6 @@ export function TrackPlaylistSubmenu(rawProps: TrackPlaylistSubmenuProps) {
   );
 }
 
-type TrackPlaylistRemoveSubmenuProps = {
-  track?: PlaylistTrackIdentity | null;
-  playlists?: SharedPlaylist[];
-  saving?: boolean;
-  error?: string;
-  onSelect?: (removal: PlaylistRemoval) => void | Promise<void>;
-  onClose?: () => void;
-  toggleOnClick?: boolean;
-  isOpen?: boolean;
-  onToggle?: () => void;
-};
-
-const REMOVE_SUBMENU_DEFAULTS = {
-  track: null as PlaylistTrackIdentity | null,
-  playlists: [] as SharedPlaylist[],
-  saving: false,
-  error: "",
-  toggleOnClick: false,
-  isOpen: false,
-};
-
-export function TrackPlaylistRemoveSubmenu(rawProps: TrackPlaylistRemoveSubmenuProps) {
-  const { track, playlists, saving, error, onSelect, onClose, toggleOnClick, isOpen, onToggle } = {
-    ...REMOVE_SUBMENU_DEFAULTS,
-    ...rawProps,
-  };
-  const [internalOpen, setInternalOpen] = useState(false);
-  const submenuOpen = typeof onToggle === "function" ? isOpen : internalOpen;
-  const { data: containing } = useQuery(
-    playlistsContainingQueryOptions(normalizeTrackForSharedIdentity(track)),
-  );
-  const hidden = useHiddenPlaylistTracks();
-  const removablePlaylists = playlists.flatMap((playlist) => {
-    if (playlist.importSource?.syncEnabled === true) return [];
-    const jobId = containing?.get(playlist.id);
-    return jobId && !hidden.get(playlist.id)?.has(jobId) ? [{ playlist, jobId }] : [];
-  });
-
-  if (!removablePlaylists.length) return null;
-
-  const handleSelect = async (playlistId: string, jobId: string) => {
-    await onSelect?.({ playlistId, jobId });
-    onClose?.();
-  };
-
-  const openVisible = toggleOnClick && submenuOpen;
-
-  return (
-    <div className={`artist-menu-submenu${openVisible ? " is-open" : ""}`}>
-      <button
-        type="button"
-        className="artist-menu-item artist-menu-submenu__trigger"
-        role="menuitem"
-        aria-expanded={toggleOnClick ? submenuOpen : undefined}
-        onClick={(event) => {
-          event.stopPropagation();
-          if (toggleOnClick) {
-            if (onToggle) onToggle();
-            else setInternalOpen((value) => !value);
-          }
-        }}
-      >
-        <span className="artist-menu-item__main">
-          <Trash2 className="artist-icon-sm" />
-          Remove from playlist
-        </span>
-        <ChevronRight
-          className={`artist-icon-sm${openVisible ? " artist-chevron--open" : ""}`}
-          aria-hidden="true"
-        />
-      </button>
-      <div className="artist-menu-submenu__panel">
-        {removablePlaylists.map(({ playlist, jobId }) => (
-          <button
-            type="button"
-            className="artist-menu-item artist-menu-item--danger"
-            key={playlist.id}
-            onClick={() => handleSelect(playlist.id, jobId)}
-            disabled={saving}
-          >
-            {playlist.name}
-          </button>
-        ))}
-        {error ? <div className="artist-error-text">{error}</div> : null}
-      </div>
-    </div>
-  );
-}
-
 type TrackPlaylistMenuProps = TrackPlaylistPickerProps & {
   disabled?: boolean;
   triggerLabel?: string;
@@ -385,7 +332,7 @@ type TrackPlaylistMenuProps = TrackPlaylistPickerProps & {
   queueItems?: QueueMenuItem[];
   onLoadPlaylists?: () => Promise<unknown>;
   onOpenChange?: (open: boolean) => void;
-  menuVariant?: "preview-tracks" | "search-suggestion";
+  menuVariant?: "preview-tracks";
 };
 
 function resolveKebabTriggerLabel(
@@ -396,7 +343,7 @@ function resolveKebabTriggerLabel(
   if (hasQueueItems) {
     return hasLibraryAction ? "Add to queue, library, or playlist" : "Add to queue or playlist";
   }
-  return hasLibraryAction ? "Add to library or playlist" : triggerLabel;
+  return hasLibraryAction ? "Add to Library or playlist" : triggerLabel;
 }
 
 function TrackPlaylistMenuTrigger({
@@ -479,8 +426,7 @@ function TrackPlaylistKebabPanel({
   playlists,
   loading,
   saving,
-  librarySaving,
-  downloading,
+  download,
   disabled,
   error,
   defaultNewPlaylistName,
@@ -488,7 +434,6 @@ function TrackPlaylistKebabPanel({
   queueItems,
   openSubmenu,
   onToggleSubmenu,
-  onAddToLibrary,
   onSelect,
   onClose,
 }: {
@@ -496,8 +441,7 @@ function TrackPlaylistKebabPanel({
   playlists: SharedPlaylist[];
   loading: boolean;
   saving: boolean;
-  librarySaving: boolean;
-  downloading: boolean;
+  download?: TrackDownloadAction;
   disabled: boolean;
   error: string;
   defaultNewPlaylistName: string;
@@ -505,7 +449,6 @@ function TrackPlaylistKebabPanel({
   queueItems: QueueMenuItem[];
   openSubmenu: boolean;
   onToggleSubmenu: () => void;
-  onAddToLibrary?: ((track: PlaylistTrackIdentity | null) => unknown) | null;
   onSelect?: (target: PlaylistSelection) => void | Promise<void>;
   onClose: () => void;
 }) {
@@ -531,26 +474,31 @@ function TrackPlaylistKebabPanel({
           </button>
         );
       })}
-      {queueItems.length > 0 && (onAddToLibrary || onSelect) ? (
+      {queueItems.length > 0 && (download || onSelect) ? (
         <div className="native-library-item-menu__separator" />
       ) : null}
-      {onAddToLibrary ? (
+      {download ? (
         <button
           type="button"
           className="artist-menu-item"
-          onClick={async () => {
-            await onAddToLibrary(track);
+          onPointerDown={download.onPrepareNow}
+          onMouseEnter={download.onPrepare}
+          onMouseLeave={download.onCancelPrepare}
+          onFocus={download.onPrepare}
+          onBlur={download.onCancelPrepare}
+          onClick={() => {
+            download.onSelect();
             onClose();
           }}
-          disabled={saving || librarySaving || downloading || disabled}
+          disabled={saving || download.disabled || disabled}
         >
           <span className="artist-menu-item__main">
-            {downloading ? (
+            {download.status === "downloading" ? (
               <DotLoader size="xs" label={null} />
             ) : (
-              <Plus className="artist-icon-sm" />
+              <Download className="artist-icon-sm" />
             )}
-            {downloading ? "Downloading…" : "Add to library"}
+            {download.label}
           </span>
         </button>
       ) : null}
@@ -592,14 +540,10 @@ const MENU_DEFAULTS = {
   queueItems: [] as QueueMenuItem[],
 };
 
-function buildPlaylistMenuClassName(menuVariant?: "preview-tracks" | "search-suggestion") {
-  return [
-    "artist-playlist-menu",
-    menuVariant === "preview-tracks" ? "artist-playlist-menu--preview-tracks" : "",
-    menuVariant === "search-suggestion" ? "artist-playlist-menu--search-suggestion" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
+function buildPlaylistMenuClassName(menuVariant?: "preview-tracks") {
+  return menuVariant
+    ? "artist-playlist-menu artist-playlist-menu--preview-tracks"
+    : "artist-playlist-menu";
 }
 
 export const TrackPlaylistMenu = forwardRef<TrackPlaylistMenuHandle, TrackPlaylistMenuProps>(
@@ -628,23 +572,15 @@ export const TrackPlaylistMenu = forwardRef<TrackPlaylistMenuHandle, TrackPlayli
     const [open, setOpen] = useState(false);
     const [openSubmenu, setOpenSubmenu] = useState(false);
     const [menuPosition, setMenuPosition] = useState({ top: 0, left: 0 });
-    const menuRef = useRef<HTMLDivElement>(null);
     const panelRef = useRef<HTMLDivElement>(null);
     const buttonRef = useRef<HTMLButtonElement>(null);
-    const { isTrackDownloading } = useActiveDownloads();
-    const downloading = Boolean(onAddToLibrary) && isTrackDownloading(track);
+    const getDownload = useTrackDownload();
+    const download = onAddToLibrary
+      ? getDownload(track ?? {}, () => onAddToLibrary(track), librarySaving)
+      : undefined;
 
     useEffect(() => {
       if (!open) return undefined;
-      const handlePointerDown = (event: PointerEvent) => {
-        const target = event.target instanceof Node ? event.target : null;
-        if (menuRef.current?.contains(target) || panelRef.current?.contains(target)) {
-          return;
-        }
-        setOpen(false);
-        setOpenSubmenu(false);
-        onOpenChange?.(false);
-      };
       const handleViewportChange = (event: Event) => {
         if (
           event.type === "scroll" &&
@@ -656,11 +592,9 @@ export const TrackPlaylistMenu = forwardRef<TrackPlaylistMenuHandle, TrackPlayli
         setOpenSubmenu(false);
         onOpenChange?.(false);
       };
-      document.addEventListener("pointerdown", handlePointerDown);
       window.addEventListener("resize", handleViewportChange);
       window.addEventListener("scroll", handleViewportChange, true);
       return () => {
-        document.removeEventListener("pointerdown", handlePointerDown);
         window.removeEventListener("resize", handleViewportChange);
         window.removeEventListener("scroll", handleViewportChange, true);
       };
@@ -680,6 +614,7 @@ export const TrackPlaylistMenu = forwardRef<TrackPlaylistMenuHandle, TrackPlayli
       positionMenuFromAnchor(anchorEl || buttonRef.current);
       setOpen(true);
       onOpenChange?.(true);
+      download?.onPrepare?.();
       await onLoadPlaylists?.();
     };
 
@@ -711,7 +646,7 @@ export const TrackPlaylistMenu = forwardRef<TrackPlaylistMenuHandle, TrackPlayli
     const isKebab = triggerVariant === "kebab";
 
     return (
-      <div className="artist-relative" ref={menuRef}>
+      <div className="artist-relative">
         <TrackPlaylistMenuTrigger
           buttonRef={buttonRef}
           triggerVariant={triggerVariant}
@@ -721,7 +656,7 @@ export const TrackPlaylistMenu = forwardRef<TrackPlaylistMenuHandle, TrackPlayli
           hasLibraryAction={Boolean(onAddToLibrary)}
           saving={saving}
           librarySaving={librarySaving}
-          downloading={downloading}
+          downloading={download?.status === "downloading"}
           disabled={disabled}
           open={open}
           onOpen={handleOpen}
@@ -729,44 +664,45 @@ export const TrackPlaylistMenu = forwardRef<TrackPlaylistMenuHandle, TrackPlayli
 
         {open
           ? createPortal(
-              <div
-                ref={panelRef}
-                className={buildPlaylistMenuClassName(menuVariant)}
-                style={{ top: menuPosition.top, left: menuPosition.left }}
-                onClick={(event) => event.stopPropagation()}
-              >
-                {isKebab ? (
-                  <TrackPlaylistKebabPanel
-                    track={track}
-                    playlists={playlists}
-                    loading={loading}
-                    saving={saving}
-                    librarySaving={librarySaving}
-                    downloading={downloading}
-                    disabled={disabled}
-                    error={error}
-                    defaultNewPlaylistName={defaultNewPlaylistName}
-                    excludedPlaylistIds={excludedPlaylistIds}
-                    queueItems={queueItems}
-                    openSubmenu={openSubmenu}
-                    onToggleSubmenu={() => setOpenSubmenu((current) => !current)}
-                    onAddToLibrary={onAddToLibrary}
-                    onSelect={onSelect}
-                    onClose={closeMenu}
-                  />
-                ) : (
-                  <TrackPlaylistPickerContent
-                    track={track}
-                    playlists={playlists}
-                    loading={loading}
-                    saving={saving}
-                    error={error}
-                    defaultNewPlaylistName={defaultNewPlaylistName}
-                    excludedPlaylistIds={excludedPlaylistIds}
-                    onSelect={handleSelect}
-                  />
-                )}
-              </div>,
+              <>
+                <PopupBackdrop onClose={closeMenu} returnFocusTo={buttonRef} />
+                <div
+                  ref={panelRef}
+                  className={buildPlaylistMenuClassName(menuVariant)}
+                  style={{ top: menuPosition.top, left: menuPosition.left }}
+                  onClick={(event) => event.stopPropagation()}
+                >
+                  {isKebab ? (
+                    <TrackPlaylistKebabPanel
+                      track={track}
+                      playlists={playlists}
+                      loading={loading}
+                      saving={saving}
+                      download={download}
+                      disabled={disabled}
+                      error={error}
+                      defaultNewPlaylistName={defaultNewPlaylistName}
+                      excludedPlaylistIds={excludedPlaylistIds}
+                      queueItems={queueItems}
+                      openSubmenu={openSubmenu}
+                      onToggleSubmenu={() => setOpenSubmenu((current) => !current)}
+                      onSelect={onSelect}
+                      onClose={closeMenu}
+                    />
+                  ) : (
+                    <TrackPlaylistPickerContent
+                      track={track}
+                      playlists={playlists}
+                      loading={loading}
+                      saving={saving}
+                      error={error}
+                      defaultNewPlaylistName={defaultNewPlaylistName}
+                      excludedPlaylistIds={excludedPlaylistIds}
+                      onSelect={handleSelect}
+                    />
+                  )}
+                </div>
+              </>,
               document.body,
             )
           : null}

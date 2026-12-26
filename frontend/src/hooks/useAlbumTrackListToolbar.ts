@@ -2,8 +2,9 @@ import { useCallback, useMemo } from "react";
 import { ListEnd, ListStart } from "../components/icons";
 import type { LibraryMenuItem } from "../components/LibraryItemMenu";
 import { useAudioQueue } from "../contexts/audioQueueContext";
+import { useLounge } from "../contexts/LoungeContext";
 import { useToast } from "../contexts/ToastContext";
-import type { QueueTrackInput } from "../utils/audioQueue.ts";
+import { findPlaybackTrack, type QueueTrack } from "../utils/audioQueue.ts";
 
 export interface PlaybackSource {
   type: string;
@@ -15,7 +16,7 @@ export function useAlbumTrackListToolbar({
   getQueueTracks,
   playbackSource,
 }: {
-  getQueueTracks: () => QueueTrackInput[];
+  getQueueTracks: () => QueueTrack[];
   playbackSource: PlaybackSource | null;
 }) {
   const {
@@ -30,27 +31,29 @@ export function useAlbumTrackListToolbar({
     currentTrack,
   } = useAudioQueue();
   const { showSuccess } = useToast();
+  const { lounge, role } = useLounge();
+  const isLoungeListener = role === "listener";
+  const loungeLocked = isLoungeListener && !lounge?.guestQueueEnabled;
 
   const queueTracks = useMemo(() => getQueueTracks(), [getQueueTracks]);
 
   const isSourceActive = matchesSource(playbackSource);
   const isCurrentListTrack = useMemo(
-    () =>
-      !!currentTrack && queueTracks.some((track) => String(track.id) === String(currentTrack.id)),
-    [currentTrack, queueTracks],
+    () => isSourceActive && Boolean(findPlaybackTrack(queueTracks, currentTrack)),
+    [currentTrack, isSourceActive, queueTracks],
   );
-  const isListPlaying = isSourceActive && isCurrentListTrack && (isPlaying || isLoading);
+  const isListPlaying = isCurrentListTrack && (isPlaying || isLoading);
 
   const handlePlayAll = useCallback(() => {
     if (queueTracks.length === 0) return;
-    if (isSourceActive && isCurrentListTrack) {
+    if (isCurrentListTrack) {
       togglePlayPause();
       return;
     }
     playQueue(queueTracks, {
       source: playbackSource,
     });
-  }, [isCurrentListTrack, isSourceActive, playbackSource, playQueue, queueTracks, togglePlayPause]);
+  }, [isCurrentListTrack, playbackSource, playQueue, queueTracks, togglePlayPause]);
 
   const handleShufflePlay = useCallback(() => {
     if (queueTracks.length === 0) return;
@@ -76,28 +79,40 @@ export function useAlbumTrackListToolbar({
 
   const disabled = queueTracks.length === 0;
   const queueMenuItems = useMemo<LibraryMenuItem[]>(
-    () => [
-      {
-        id: "queue-next",
-        label: "Play next",
-        icon: ListStart,
-        disabled,
-        onSelect: handleQueueNext,
-      },
-      {
-        id: "queue-add",
-        label: "Add to queue",
-        icon: ListEnd,
-        disabled,
-        onSelect: handleAddToQueue,
-      },
-    ],
-    [disabled, handleAddToQueue, handleQueueNext],
+    () =>
+      isLoungeListener
+        ? [
+            {
+              id: "queue-add",
+              label: "Add to Lounge",
+              icon: ListEnd,
+              disabled: disabled || loungeLocked,
+              onSelect: handleAddToQueue,
+            },
+          ]
+        : [
+            {
+              id: "queue-next",
+              label: "Play next",
+              icon: ListStart,
+              disabled,
+              onSelect: handleQueueNext,
+            },
+            {
+              id: "queue-add",
+              label: "Add to queue",
+              icon: ListEnd,
+              disabled,
+              onSelect: handleAddToQueue,
+            },
+          ],
+    [disabled, handleAddToQueue, handleQueueNext, isLoungeListener, loungeLocked],
   );
 
   return {
     disabled,
     isListPlaying,
+    firstTrack: isCurrentListTrack ? undefined : queueTracks.find((track) => track.src),
     isShuffleEnabled,
     handlePlayAll,
     handleShufflePlay,

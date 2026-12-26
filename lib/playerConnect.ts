@@ -6,7 +6,8 @@ export const CONNECT_COMMAND_RATE_WINDOW_MS = 2000;
 export const CONNECT_COMMAND_RATE_MAX = 40;
 
 export type ConnectDeviceKind = "desktop" | "mobile" | "web";
-export type ConnectRepeatMode = "off" | "all" | "one";
+export const REPEAT_MODES = ["off", "all", "one", "smart"] as const;
+export type ConnectRepeatMode = (typeof REPEAT_MODES)[number];
 
 export type ConnectQueueSource = {
   type: string;
@@ -38,6 +39,7 @@ export type ConnectTrack = {
   libraryArtistId?: string | number | null;
   favoriteId?: string | null;
   queueSource?: ConnectQueueSource | null;
+  queued?: boolean;
 };
 
 export type ConnectTransferPayload = {
@@ -241,3 +243,17 @@ export const PLAYER_CONNECT_CLIENT_MESSAGE_TYPES = new Set<string>([
   "player_command",
   "player_command_result",
 ]);
+
+export function mergePlayerState(
+  previous: ConnectPlayerState | null,
+  incoming: ConnectPlayerState,
+): ConnectPlayerState {
+  if (incoming.queueIncluded || !previous) return incoming;
+  return {
+    ...incoming,
+    windowStart: incoming.windowStart ?? previous.windowStart ?? 0,
+    queue: previous.queue,
+    playbackOrder: previous.playbackOrder,
+    source: previous.source,
+  };
+}

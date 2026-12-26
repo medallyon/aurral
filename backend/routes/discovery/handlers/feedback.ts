@@ -1,15 +1,27 @@
+import {
+  catalogFavorite,
+  getCatalogFavorites,
+  saveCatalogFavorites,
+  removeCatalogFavorite,
+} from "../../../services/catalogFavorites.ts";
 import { Hono } from "hono";
 import * as v from "valibot";
-import { requireAuth } from "../../../middleware/guards.ts";
+import { guestImport } from "../../../../lib/guestCollection.ts";
+import { hasPermission } from "../../../services/auth.ts";
+import { importGuestCollection } from "../../../services/guestCollection.ts";
+import { requireAuth, requireUserAccount } from "../../../middleware/guards.ts";
 import type { AppEnv } from "../../../middleware/requestUser.ts";
 import { validate } from "../../../middleware/validate.ts";
 import {
   getDiscoveryFeedback,
   addDiscoveryFeedback,
+  requestUserDiscoveryRefresh,
   removeDiscoveryFeedback,
   restoreDiscoveryFeedback,
   resetDiscoveryFeedback,
 } from "../../../services/discovery/index.ts";
+import { DISCOVERY_FEEDBACK_LIMIT } from "../../../../lib/discoveryFeedback.ts";
+import { UUID_REGEX } from "../../../../lib/uuid.ts";
 import { asAppError } from "../../../../lib/errors.ts";
 
 const text = v.nullish(v.string());
@@ -26,6 +38,19 @@ const feedbackInput = v.object({
   seedContext: textList,
 });
 
+const artistPicks = v.object({
+  artists: v.pipe(
+    v.array(
+      v.object({
+        id: v.pipe(v.string(), v.regex(UUID_REGEX), v.toLowerCase()),
+        name: v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(500)),
+      }),
+    ),
+    v.minLength(1),
+    v.maxLength(DISCOVERY_FEEDBACK_LIMIT),
+  ),
+});
+
 const restoreInput = v.object({
   removeIds: v.optional(v.array(v.string()), []),
   entries: v.optional(
@@ -35,6 +60,47 @@ const restoreInput = v.object({
 });
 
 export default new Hono<AppEnv>()
+  .post(
+    "/guest-collection",
+    requireAuth,
+    requireUserAccount,
+    validate("json", guestImport),
+    (c) => {
+      const user = c.var.user;
+      const collection = c.req.valid("json");
+      if (collection.playlists.length && !hasPermission(user, "accessPlaylists")) {
+        return c.json({ error: "Playlist access required" }, 403);
+      }
+      importGuestCollection(user.id, collection);
+      return c.json({ success: true }, 200);
+    },
+  )
+  .get("/favorites", requireAuth, (c) => c.json(getCatalogFavorites(c.var.user.id), 200))
+  .put(
+    "/favorites",
+    requireAuth,
+    validate(
+      "json",
+      v.object({
+        item: catalogFavorite,
+        starred: v.boolean(),
+        starredAt: v.optional(
+          v.pipe(
+            v.number(),
+            v.safeInteger(),
+            v.minValue(1),
+            v.check((value) => value <= Date.now()),
+          ),
+        ),
+      }),
+    ),
+    (c) => {
+      const { item, starred, starredAt } = c.req.valid("json");
+      if (starred) saveCatalogFavorites(c.var.user.id, [item], starredAt);
+      const original = starred ? undefined : removeCatalogFavorite(c.var.user.id, item);
+      return c.json({ success: true, starredAt: original }, 200);
+    },
+  )
   .get("/feedback", requireAuth, (c) =>
     c.json({ feedback: getDiscoveryFeedback(c.var.user.id) }, 200),
   )
@@ -49,6 +115,15 @@ export default new Hono<AppEnv>()
         400,
       );
     }
+  })
+  .post("/feedback/artists", requireAuth, validate("json", artistPicks), (c) => {
+    const userId = c.var.user.id;
+    saveCatalogFavorites(
+      userId,
+      c.req.valid("json").artists.map((artist) => ({ ...artist, kind: "artist" })),
+    );
+    requestUserDiscoveryRefresh(userId, { reason: "onboarding", delaySeconds: 0 });
+    return c.json({ success: true }, 200);
   })
   .delete("/feedback/:id", requireAuth, (c) =>
     c.json(

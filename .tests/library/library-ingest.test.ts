@@ -1,3 +1,4 @@
+import "../helpers/unpacedMetadata.ts";
 import type * as Rows from "../../backend/db/rows.ts";
 import { test, beforeEach, afterAll, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
@@ -26,14 +27,6 @@ import {
 import { writeFlacFixture } from "../helpers/flacFixture.ts";
 import { requireFixture } from "../playlists/fixtures.ts";
 
-vi.mock("../../backend/services/apiClients/rateLimiter.ts", async (importOriginal) => {
-  const { default: createRateLimiter } =
-    await importOriginal<typeof import("../../backend/services/apiClients/rateLimiter.ts")>();
-  return {
-    default: (_minTime: number, options: Parameters<typeof createRateLimiter>[1]) =>
-      createRateLimiter(0, options),
-  };
-});
 vi.mock("../../backend/services/metadataProviderBudget.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../backend/services/metadataProviderBudget.ts")>()),
   reserveMetadataProviderRequest: () => 0,
@@ -187,8 +180,8 @@ test("copy files music under Aurral's names, keeps the source, and starts unmoni
   assert.equal(JSON.parse(requireValue(requireValue(album).metadata_json)).monitored, false);
   assert.deepEqual(
     db
-      .prepare<unknown[], Rows.LibraryTracksRow["monitored"]>(
-        "SELECT monitored FROM library_tracks",
+      .prepare<unknown[], Rows.LibraryAlbumTracksRow["monitored"]>(
+        "SELECT monitored FROM library_album_tracks",
       )
       .pluck()
       .all(),
@@ -274,8 +267,16 @@ async function ingestBesideExistingTrack(monitor: string) {
       db
         .prepare<
           unknown[],
-          { title: Rows.LibraryTracksRow["title"]; monitored: Rows.LibraryTracksRow["monitored"] }
-        >("SELECT title, monitored FROM library_tracks ORDER BY title")
+          {
+            title: Rows.LibraryTracksRow["title"];
+            monitored: Rows.LibraryAlbumTracksRow["monitored"];
+          }
+        >(
+          `SELECT track.title, link.monitored
+           FROM library_album_tracks AS link
+           JOIN library_tracks AS track ON track.id = link.track_id
+           ORDER BY track.title`,
+        )
         .all()
         .map((row) => [row.title, row.monitored]),
     );
@@ -330,6 +331,60 @@ test("an ingest refuses a Monitor choice it does not know", async () => {
   );
 });
 
+test("copying from a former Library folder keeps the new copy after scanning", async () => {
+  const source = newSource();
+  const original = await makeTrack(path.join(source, "Song.flac"), {
+    artist: "Former Artist",
+    album: "Former Album",
+    title: "Song",
+    track: "1",
+  });
+  await scanMusicRoot({ rootPath: source, source: "aurral" });
+  const [item] = await apply(await ingest(source, "copy"));
+  assert.equal(item?.status, "done");
+  await scanMusicRoot({ rootPath: root, source: "aurral" });
+  await settleIngestedMusic();
+  assert.equal(await exists(original), true);
+  assert.equal(
+    await exists(path.join(root, "Former Artist", "Former Album", "01 - Song.flac")),
+    true,
+  );
+});
+
+test("moving a former Library folder keeps its indexed files and playlist jobs together", async () => {
+  const { downloadTracker } =
+    await import("../../backend/services/downloadJobs/downloadTracker.ts");
+  const source = newSource();
+  const oldPath = await makeTrack(path.join(source, "Old", "Song.flac"), {
+    artist: "Moved Artist",
+    album: "Moved Album",
+    title: "Song",
+    track: "1",
+  });
+  await scanMusicRoot({ rootPath: source, source: "aurral" });
+  const media = db.prepare<[], Pick<Rows.LibraryMediaFilesRow, "id" | "path" | "track_id">>(
+    "SELECT id, path, track_id FROM library_media_files WHERE source = 'aurral'",
+  );
+  const original = requireValue(media.get());
+  const job = requireValue(
+    downloadTracker.addJob({ artistName: "Moved Artist", trackName: "Song" }, "playlist-1"),
+  );
+  downloadTracker.setDone(job, oldPath, "Moved Album");
+
+  const { playlistManager } = await import("../../backend/services/playlists/playlistManager.ts");
+  const sync = vi.spyOn(playlistManager, "requestPlaylistSync").mockImplementation(() => {});
+  const [item] = await apply(await ingest(source, "move"));
+  assert.equal(item?.status, "done");
+  assert.equal(sync.mock.calls.length, 1);
+  sync.mockRestore();
+  const destination = path.join(root, "Moved Artist", "Moved Album", "01 - Song.flac");
+  assert.equal(await exists(destination), true);
+  await scanMusicRoot({ rootPath: root, source: "aurral" });
+  await settleIngestedMusic();
+  assert.deepEqual(media.all(), [{ ...original, path: destination }]);
+  assert.equal(downloadTracker.getJob(job)?.finalPath, destination);
+});
+
 test("never overwrites: a different file in the way stays, and the source is skipped", async () => {
   const source = newSource();
   const incoming = await makeTrack(path.join(source, "Busy", "Album", "01.flac"), {
@@ -375,6 +430,13 @@ test("an identical file already in the Library is kept once", async () => {
   const moved = path.join(moveSource, "Twin", "Album", "same.flac");
   await mkdir(path.dirname(moved), { recursive: true });
   await copyFile(library, moved);
+  await scanMusicRoot({ rootPath: moveSource, source: "aurral" });
+  const { downloadTracker } =
+    await import("../../backend/services/downloadJobs/downloadTracker.ts");
+  const job = requireValue(
+    downloadTracker.addJob({ artistName: "Twin", trackName: "Same" }, "playlist-1"),
+  );
+  downloadTracker.setDone(job, moved, "Album");
 
   assert.equal((await apply(await ingest(copySource, "copy")))[0]?.status, "duplicate");
   assert.equal(await exists(copied), true);
@@ -383,6 +445,10 @@ test("an identical file already in the Library is kept once", async () => {
   assert.equal(await exists(moved), false);
   assert.equal(await exists(library), true);
   assert.equal(await exists(path.join(moveSource, "Twin")), false);
+  assert.equal(downloadTracker.getJob(job)?.finalPath, library);
+  assert.deepEqual(db.prepare<[], string>("SELECT path FROM library_media_files").pluck().all(), [
+    library,
+  ]);
 });
 
 const describe = (id: number) =>
@@ -586,8 +652,11 @@ test("a copy the Library scan files with a track the Library already had is take
   assert.deepEqual(filesOfTrack("Song"), [kept]);
   assert.equal(
     db
-      .prepare<unknown[], Rows.LibraryTracksRow["monitored"]>(
-        "SELECT monitored FROM library_tracks WHERE title = 'Song'",
+      .prepare<unknown[], Rows.LibraryAlbumTracksRow["monitored"]>(
+        `SELECT link.monitored
+         FROM library_album_tracks AS link
+         JOIN library_tracks AS track ON track.id = link.track_id
+         WHERE track.title = 'Song'`,
       )
       .pluck()
       .get(),
@@ -647,6 +716,28 @@ test("a copy taken back out is recorded and rescanned even when its lyrics canno
     ).changedPaths?.includes(filed),
     true,
   );
+});
+
+test("a playlist follows the kept track when another copy arrives during Move", async () => {
+  const { downloadTracker } =
+    await import("../../backend/services/downloadJobs/downloadTracker.ts");
+  const { id, kept, job, filed } = await sourceTheScanJoinsToALibraryTrack({
+    mode: "move",
+    prepare: async (source, song) => {
+      await scanMusicRoot({ rootPath: source, source: "aurral" });
+      const job = requireValue(
+        downloadTracker.addJob({ artistName: "Twice", trackName: "Song" }, "playlist-1"),
+      );
+      downloadTracker.setDone(job, song, "Album");
+      return { job };
+    },
+  });
+  await apply(id);
+  assert.equal(downloadTracker.getJob(job)?.finalPath, filed);
+  await scanMusicRoot({ rootPath: root, source: "aurral" });
+  await settleIngestedMusic();
+  assert.equal(await exists(filed), false);
+  assert.equal(downloadTracker.getJob(job)?.finalPath, kept);
 });
 
 test("a moved file the Library scan files with a track the Library already had goes back to its source with its art and lyrics, offered for removal, and the Library keeps its own, even when two source folders filed into one album", async () => {
@@ -873,6 +964,86 @@ test("a lossless source of a track the Library has only in a lossy format is lis
   assert.equal(await exists(flac), true);
 });
 
+for (const mode of ["move", "copy", "hardlink"]) {
+  test(`replacing the Library's worse copies keeps the track and its name (${mode})`, async () => {
+    const song = { artist: "Better", album: "Album", title: "Song", track: "1" };
+    const other = { ...song, title: "Other", track: "2" };
+    const lossy = await libraryTrack(path.join("Better", "Album", "01 - Song.mp3"), song);
+    const low = await libraryTrack(path.join("Better", "Album", "02 - Other.mp3"), other, {
+      seconds: 2,
+      bitrate: "96k",
+    });
+    const mediaRow = db.prepare<[string], Rows.LibraryMediaFilesRow>(
+      "SELECT * FROM library_media_files WHERE path = ? AND available = 1",
+    );
+    const trackIds = [lossy, low].map((file) => requireValue(mediaRow.get(file)).track_id);
+    const source = newSource();
+    const flac = await makeTrack(path.join(source, "song.flac"), song);
+    const high = await makeTrack(path.join(source, "other.mp3"), other, {
+      seconds: 2,
+      bitrate: "320k",
+    });
+    const highBytes = await readFile(high);
+
+    const id = await ingest(source, mode);
+    await apply(id);
+    assert.equal(requireValue(describe(id)).replaceable, 2);
+    await operations.replaceLibraryCopies(id);
+    const items = await apply(id);
+
+    assert.deepEqual(
+      items.map(({ status }) => status),
+      ["done", "done"],
+    );
+    assert.equal(requireValue(describe(id)).replaceable, 0);
+    const renamed = path.join(path.dirname(lossy), "01 - Song.flac");
+    assert.deepEqual((await readdir(path.dirname(lossy))).sort(), [
+      "01 - Song.flac",
+      "02 - Other.mp3",
+    ]);
+    assert.deepEqual(await readFile(low), highBytes);
+    assert.deepEqual(
+      [renamed, low].map((file) => requireValue(mediaRow.get(file)).track_id),
+      trackIds,
+    );
+    assert.equal(mediaRow.get(lossy), undefined);
+    assert.deepEqual(
+      [await exists(flac), await exists(high)],
+      mode === "move" ? [false, false] : [true, true],
+    );
+  });
+}
+
+for (const changed of ["Library copy", "source"]) {
+  test(`nothing is replaced when the ${changed} became another song since the ingest`, async () => {
+    const tags = { artist: "Changed", album: changed, title: "Song", track: "1" };
+    const library = await libraryTrack(path.join("Changed", changed, "01 - Song.mp3"), tags, {
+      seconds: 2,
+      bitrate: "96k",
+    });
+    const source = newSource();
+    const offered = await makeTrack(path.join(source, "song.mp3"), tags, {
+      seconds: 2,
+      bitrate: "192k",
+    });
+    const id = await ingest(source, "move");
+    await apply(id);
+    await makeTrack(
+      changed === "source" ? offered : library,
+      { ...tags, title: "Another" },
+      { seconds: 2, bitrate: changed === "source" ? "256k" : "64k" },
+    );
+    const before = await readFile(library);
+
+    await operations.replaceLibraryCopies(id);
+    const [item] = await apply(id);
+
+    assert.equal(requireValue(item).status, "skipped");
+    assert.deepEqual(await readFile(library), before);
+    assert.equal(await exists(offered), true);
+  });
+}
+
 test("a source at a higher bitrate than the Library's copy is listed, never offered for removal", async () => {
   const tags = { artist: "Bitrate", album: "Album", title: "Song", track: "1" };
   const library = await libraryTrack(path.join("Bitrate", "Album", "01 - Song.mp3"), tags, {
@@ -922,7 +1093,9 @@ test("removing kept sources checks each against the Library again, removes empti
   assert.deepEqual(requireValue(describe(id)).sources, { removable: 2, removed: 0 });
   await scanMusicRoot({ rootPath: root, source: "aurral" });
   await settleIngestedMusic();
-  const unmonitorFour = db.prepare("UPDATE library_tracks SET monitored = 0 WHERE title = 'Four'");
+  const unmonitorFour = db.prepare(
+    "UPDATE library_album_tracks SET monitored = 0 WHERE track_id IN (SELECT id FROM library_tracks WHERE title = 'Four')",
+  );
   assert.equal(unmonitorFour.run().changes, 1);
 
   await operations.removeDuplicateFiles(id);
@@ -962,8 +1135,11 @@ test("removing kept sources checks each against the Library again, removes empti
   await settleIngestedMusic();
   assert.equal(
     db
-      .prepare<unknown[], Rows.LibraryTracksRow["monitored"]>(
-        "SELECT monitored FROM library_tracks WHERE title = 'Four'",
+      .prepare<unknown[], Rows.LibraryAlbumTracksRow["monitored"]>(
+        `SELECT link.monitored
+         FROM library_album_tracks AS link
+         JOIN library_tracks AS track ON track.id = link.track_id
+         WHERE track.title = 'Four'`,
       )
       .pluck()
       .get(),

@@ -1,3 +1,5 @@
+import "../helpers/unpacedMetadata.ts";
+import * as v from "valibot";
 import { requireFixture } from "./fixtures.ts";
 import { localDownloadWorker } from "../download/fixtures.ts";
 import { test, beforeEach, afterAll, vi } from "vite-plus/test";
@@ -233,6 +235,56 @@ test("a playlist adds its tracks to the Library and deleting it keeps every file
   await assertStillInLibrary(fetchedFile);
 });
 
+test("appending a track with an existing Library job does not scan the library", async () => {
+  const track = { artistName: "Reuse Band", albumName: "Reuse Record", trackName: "Already Here" };
+  const libraryFile = await addLibraryFile(track);
+  const jobId = downloadTracker.addJob(track, "library");
+  assert.ok(jobId != null);
+  downloadTracker.setDone(jobId, libraryFile, track.albumName);
+  const { playlist } = await createPlaylist([], { name: "Empty playlist" });
+  const scheduleScanLibrary = vi.spyOn(playlistManager, "scheduleScanLibrary");
+  scheduleScanLibrary.mockClear();
+
+  await operations.processPlaylistOperation({
+    kind: "static-playlist-append-tracks",
+    playlistId: playlist.id,
+    tracks: [track],
+  });
+
+  assert.equal(scheduleScanLibrary.mock.calls.length, 0);
+  const stored = config.flowPlaylistConfig.getStaticPlaylist(playlist.id)?.tracks[0];
+  assert.equal(stored?.canonicalJobId, jobId);
+});
+
+test("syncing an imported playlist onto an existing Library job does not scan the library", async () => {
+  const track = { artistName: "Sync Band", albumName: "Sync Record", trackName: "Already Synced" };
+  const libraryFile = await addLibraryFile(track);
+  const jobId = downloadTracker.addJob(track, "library");
+  assert.ok(jobId != null);
+  downloadTracker.setDone(jobId, libraryFile, track.albumName);
+  const playlist = config.flowPlaylistConfig.createStaticPlaylist({
+    name: "Synced playlist",
+    tracks: [],
+    importSource: synced,
+  });
+  const scheduleScanLibrary = vi.spyOn(playlistManager, "scheduleScanLibrary");
+  scheduleScanLibrary.mockClear();
+
+  await operations.processPlaylistOperation({
+    kind: "static-playlist-update",
+    playlistId: playlist.id,
+    tracks: [track],
+    hasTracksUpdate: true,
+    hasImportSourceUpdate: true,
+    importSource: playlist.importSource,
+    mergeImportSource: true,
+  });
+
+  assert.equal(scheduleScanLibrary.mock.calls.length, 0);
+  const stored = config.flowPlaylistConfig.getStaticPlaylist(playlist.id)?.tracks[0];
+  assert.equal(stored?.canonicalJobId, jobId);
+});
+
 test("deleting a playlist with dropFiles removes only unshared files it downloaded", async () => {
   const reused = { artistName: "Reuse Band", albumName: "Reuse Record", trackName: "Already Here" };
   const fetched = { artistName: "Fresh Band", albumName: "Fresh Record", trackName: "Only Here" };
@@ -391,7 +443,7 @@ test("an import queues its downloads only once its playlist is saved, and a retr
   }));
   await linkTracksToLibrary(
     tracks.map((track) => requireFixture(normalizePlaylistTrack(track))),
-    { startedByPlaylist: "retried-import" },
+    { startedByPlaylist: "retried-import", download: true },
   );
   const staged = new Map(downloadTracker.getAll().map((job) => [job.trackName, job.id]));
   const save = config.flowPlaylistConfig.createStaticPlaylist.bind(config.flowPlaylistConfig);
@@ -410,38 +462,83 @@ test("an import queues its downloads only once its playlist is saved, and a retr
   );
 });
 
-test("a playlist save that dies while queueing its downloads keeps neither the save nor new jobs", async () => {
-  const failNextQueue = () =>
-    vi.spyOn(downloadTracker, "setPending").mockImplementationOnce(() => {
-      throw new Error("database is locked");
-    });
-  const track = (trackName: string) => ({ artistName: "Band", albumName: "Record", trackName });
-
-  const setPending = downloadTracker.setPending.bind(downloadTracker);
-  vi.spyOn(downloadTracker, "setPending")
-    .mockImplementationOnce(setPending)
-    .mockImplementationOnce(() => {
-      throw new Error("database is locked");
-    });
-  await assert.rejects(
-    createPlaylist([track("One"), track("Two")], { playlistId: "half-queued" }),
-    /locked/,
+test("a playlist queues new downloads in order without rewriting each job three times", async () => {
+  const tracks = Array.from({ length: 100 }, (_, i) =>
+    requireFixture(normalizePlaylistTrack({ artistName: "Band", trackName: "Song " + i })),
   );
-  assert.equal(config.flowPlaylistConfig.getStaticPlaylist("half-queued"), null);
-  assert.deepEqual(downloadTracker.getAll(), []);
-
-  const { playlist } = await createPlaylist([track("One")]);
-  failNextQueue();
-  await assert.rejects(
-    operations.processPlaylistOperation({
-      kind: "static-playlist-append-tracks",
-      playlistId: playlist.id,
-      tracks: [track("Two")],
+  const first = downloadTracker.addJob({ artistName: "Band", trackName: "First" }, "library");
+  const id = "queue-order";
+  const linked = await linkTracksToLibrary([...tracks, tracks[0]!], {
+    startedByPlaylist: id,
+    download: true,
+    requester: testUser(42),
+  });
+  const before = downloadTracker.getRevision();
+  const playlist = linked.commit(() =>
+    config.flowPlaylistConfig.createStaticPlaylist({
+      id,
+      name: "Queue order",
+      tracks: linked.tracks,
     }),
-    /locked/,
   );
-  assert.equal(config.flowPlaylistConfig.getStaticPlaylist(playlist.id)?.tracks.length, 1);
-  assert.equal(downloadTracker.getAll().length, 1);
+  assert.equal(playlist.tracks.length, tracks.length);
+  assert.deepEqual(
+    downloadTracker.peekPending(101).map((job) => job.id),
+    [first, ...playlist.tracks.map((track) => track.canonicalJobId)],
+  );
+  const { getTrackJobRequesterId } = await import("../../backend/services/aurralHistoryService.ts");
+  assert.equal(getTrackJobRequesterId(requireFixture(linked.queuedJobIds.at(-1))), 42);
+  assert.equal(downloadTracker.getRevision() - before, tracks.length);
+});
+
+test("a job cancelled between linking and saving is never reactivated", async () => {
+  const linked = await linkTracksToLibrary(
+    ["One", "Two"].map((trackName) =>
+      requireFixture(normalizePlaylistTrack({ artistName: "Band", trackName })),
+    ),
+    { startedByPlaylist: "changed", download: true },
+  );
+  const first = requireFixture(linked.queuedJobIds[0]);
+  downloadTracker.setPending(first);
+  downloadTracker.setCancelled(first);
+  linked.commit(() =>
+    config.flowPlaylistConfig.createStaticPlaylist({
+      id: "changed",
+      name: "Changed",
+      tracks: linked.tracks,
+    }),
+  );
+  assert.equal(downloadTracker.getJob(first)?.status, "cancelled");
+  assert.equal(downloadTracker.getJob(linked.queuedJobIds[1])?.status, "pending");
+});
+
+test("a playlist save that dies while queueing its downloads keeps neither the save nor new jobs", async () => {
+  const track = (trackName: string) => ({ artistName: "Band", albumName: "Record", trackName });
+  db.exec(`CREATE TEMP TRIGGER interrupt_queue BEFORE UPDATE OF status ON download_jobs
+    WHEN NEW.status = 'pending' AND NEW.track_name = 'Two'
+    BEGIN SELECT RAISE(ABORT, 'database is locked'); END`);
+  try {
+    await assert.rejects(
+      createPlaylist([track("One"), track("Two")], { playlistId: "half-queued" }),
+      /locked/,
+    );
+    assert.equal(config.flowPlaylistConfig.getStaticPlaylist("half-queued"), null);
+    assert.deepEqual(downloadTracker.getAll(), []);
+
+    const { playlist } = await createPlaylist([track("One")]);
+    await assert.rejects(
+      operations.processPlaylistOperation({
+        kind: "static-playlist-append-tracks",
+        playlistId: playlist.id,
+        tracks: [track("Two")],
+      }),
+      /locked/,
+    );
+    assert.equal(config.flowPlaylistConfig.getStaticPlaylist(playlist.id)?.tracks.length, 1);
+    assert.equal(downloadTracker.getAll().length, 1);
+  } finally {
+    db.exec("DROP TRIGGER interrupt_queue");
+  }
 });
 
 test("an import that fails while linking its tracks leaves no new downloads behind", async () => {
@@ -1204,4 +1301,53 @@ test("linkTracksToLibrary matches Unicode library job names and deduplicates rep
   assert.ok(linked.tracks[1]!.canonicalJobId);
   assert.equal(linked.tracks[2]!.canonicalJobId, linked.tracks[1]!.canonicalJobId);
   assert.equal(linked.createdJobIds.length, 1);
+});
+
+test("guest imports require access and only queue the user's saved track metadata once", async () => {
+  const { playlistOperationQueue: queue } = await import("../../backend/services/jobs/queues.ts");
+  const { getCatalogFavorites } = await import("../../backend/services/catalogFavorites.ts");
+  const { staticPlaylistJobs } = await import("../../backend/services/playlists/playlistJobs.ts");
+  const { id } = requireFixture(
+    userOps.createUser("new-listener", "hash", "user", { accessPlaylists: true }),
+  );
+  const listener = testUser(id, { permissions: { accessPlaylists: true } });
+  const artist = { kind: "artist", name: "New Band", id: randomUUID() };
+  const track = { artistName: artist.name, trackName: "New Song", artistMbid: artist.id };
+  const playlist = {
+    id: randomUUID(),
+    name: "Guest playlist",
+    ownerUserId: 42,
+    downloadMissing: true,
+    tracks: [
+      { ...track, path: "/private/song.flac", canonicalJobId: "another-job", libraryTrackId: 42 },
+    ],
+  };
+  const post = (user: typeof listener | undefined) =>
+    signedInAs(user)
+      .route("/", api)
+      .request("/discover/guest-collection", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ favorites: [artist], playlists: [playlist] }),
+      });
+  assert.equal((await post(undefined)).status, 401);
+  assert.equal((await post(testUser(id))).status, 403);
+  assert.deepEqual(getCatalogFavorites(id).favorites, []);
+  assert.equal(queue.list().length, 0);
+  assert.equal((await post(listener)).status, 200);
+  assert.equal((await post(listener)).status, 200);
+  assert.deepEqual(getCatalogFavorites(id).favorites, [artist]);
+  const jobs = queue.list();
+  assert.equal(jobs.length, 1);
+  const payload = v.parse(operations.playlistOperationSchema, jobs[0]?.payload);
+  assert.equal(payload.kind, "static-playlist-create");
+  assert.equal(payload.ownerUserId, id);
+  assert.equal(payload.downloadMissing, false);
+  assert.deepEqual(payload.tracks, [track]);
+  await operations.processPlaylistOperation(payload);
+  const saved = requireFixture(
+    config.flowPlaylistConfig.getStaticPlaylist(String(payload.playlistId)),
+  );
+  assert.equal(saved.ownerUserId, id);
+  assert.equal(staticPlaylistJobs(saved)[0]?.status, "saved");
 });

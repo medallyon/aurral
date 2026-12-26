@@ -1,12 +1,15 @@
+import { existsSync } from "fs";
 import fs from "fs/promises";
 import path from "path";
+import { readIsrc } from "./trackMatching/nativeMatcher.ts";
 import type { ICommonTagsResult, IFormat, IOptions } from "music-metadata";
 import { parseFile } from "./musicMetadata.ts";
 import { db } from "../config/db-sqlite.ts";
+import { FLOW_DOWNLOAD_DIRS } from "./downloadPaths.ts";
 import { flowPlaylistConfig } from "./playlists/flowPlaylistConfig.ts";
 import { readRawLibraryMetadata } from "./libraryMetadata.ts";
 import { asAppError } from "../../lib/errors.ts";
-import type { LibraryAlbumsRow, LibraryTracksRow } from "../db/rows.ts";
+import type { LibraryAlbumsRow, LibraryArtistsRow, LibraryTracksRow } from "../db/rows.ts";
 import { isUnknownTitle } from "./trackMatching/titleText.ts";
 import {
   buildFallbackIdentityKey,
@@ -40,6 +43,7 @@ import {
   type LibraryMediaFileState,
 } from "./libraryMediaStore.ts";
 import { mapWithConcurrency } from "./discovery/helpers.ts";
+import { markLibrarySearchIndexDirty } from "./librarySearchIndex.ts";
 import { getLibraryManagementEntry, setLibraryManagement } from "./libraryManagementStore.ts";
 import {
   readAurralIdentity,
@@ -106,6 +110,7 @@ const READ_MARK_INTERVAL_MS = 5000;
 
 const AUDIO_EXTENSIONS = new Set([
   ".aac",
+  ".aif",
   ".aiff",
   ".ape",
   ".flac",
@@ -122,10 +127,9 @@ const AUDIO_EXTENSIONS = new Set([
 const EXCLUDED_DIRECTORIES = new Set([
   ".git",
   "_fallback",
-  "_flows",
+  ...FLOW_DOWNLOAD_DIRS,
   "_playlists",
   "_staging",
-  "aurral-weekly-flow",
 ]);
 
 export function isLibraryScanExcludedDirectory(name: unknown) {
@@ -212,11 +216,18 @@ const applyMetadataEnrichment = (
   return { ...metadata, common };
 };
 
-function readPathFallback(filePath: string, rootPath: string) {
+function readFilePosition(fileName: string, taggedTitle?: string) {
+  // A numeric title like 210407.2 has no prefix. Keep inferring positions
+  // when a tag includes both the prefix and song name, e.g. 03-Time.
+  if (fileName === taggedTitle && /^\d+(?:\.\d+)*$/.test(fileName)) return null;
+  return /^(?:([1-9])-(?=\d{2,3}(?:[. _]|$)))?(\d+)(?:[. _-]+|$)/.exec(fileName);
+}
+
+function readPathFallback(filePath: string, rootPath: string, taggedTitle?: string) {
   const relative = path.relative(rootPath, filePath);
   const segments = relative.split(path.sep).filter(Boolean);
   const fileName = path.basename(filePath, path.extname(filePath));
-  const position = /^(?:([1-9])-(?=\d{2,3}(?:[. _]|$)))?(\d+)(?:[. _-]+|$)/.exec(fileName);
+  const position = readFilePosition(fileName, taggedTitle);
   return {
     artistName: text(segments.at(-3)) || "Unknown Artist",
     albumName: text(segments.at(-2)) || "Unknown Album",
@@ -256,7 +267,11 @@ function resolveTaggedAlbumArtist(
   return isUrl || isBareYear ? "" : rawAlbumArtist;
 }
 
-function resolveArtistMbidsFromTags(common: Partial<ICommonTagsResult>, taggedAlbumArtist: string) {
+function resolveArtistMbidsFromTags(
+  common: Partial<ICommonTagsResult>,
+  taggedAlbumArtist: string,
+  trackArtist: string,
+) {
   if (common.mbAlbumArtistId) {
     return [
       ...new Set(
@@ -268,6 +283,17 @@ function resolveArtistMbidsFromTags(common: Partial<ICommonTagsResult>, taggedAl
     ];
   }
   if (isVariousArtistsCredit(taggedAlbumArtist)) return [VARIOUS_ARTISTS_MBID];
+  if (common.compilation) {
+    const album = text(common.album);
+    if (!taggedAlbumArtist && album && !UNKNOWN_ALBUM_TAG.test(album))
+      return [VARIOUS_ARTISTS_MBID];
+  }
+  if (
+    taggedAlbumArtist &&
+    (trackArtist || common.compilation) &&
+    taggedAlbumArtist.toLowerCase() !== trackArtist.toLowerCase()
+  )
+    return [];
   const single = normalizeMbid(common.mbArtistId);
   return single ? [single] : [];
 }
@@ -312,7 +338,7 @@ function resolveRecordArtistInfo(
     usableTrackArtist || fallbackArtist,
     releaseYear,
   );
-  const artistMbids = resolveArtistMbidsFromTags(common, taggedAlbumArtist);
+  const artistMbids = resolveArtistMbidsFromTags(common, taggedAlbumArtist, usableTrackArtist);
   const artistMbid = artistMbids[0] ?? null;
   const multiAlbumArtistNames = resolveMultiAlbumArtistNames(
     common,
@@ -372,7 +398,7 @@ function buildRecordQuality(format: ScannedMetadata["format"]) {
 
 function buildMetadataRecord(metadata: ScannedMetadata, filePath: string, rootPath: string) {
   const common = normalizeMetadata(metadata);
-  const fallback = readPathFallback(filePath, rootPath);
+  const fallback = readPathFallback(filePath, rootPath, text(common.title));
   const releaseDate = extractReleaseDateTag(common);
   const releaseYear = /^\d{4}/.exec(releaseDate ?? "")?.[0] || "";
   const artist = resolveRecordArtistInfo(common, fallback.artistName, releaseYear);
@@ -397,6 +423,7 @@ function buildMetadataRecord(metadata: ScannedMetadata, filePath: string, rootPa
     title,
   });
 
+  const { genres: _ignoredGenres, ...nonGenreTags } = common;
   return {
     ...keys,
     artistMbid: artist.artistMbid,
@@ -409,6 +436,7 @@ function buildMetadataRecord(metadata: ScannedMetadata, filePath: string, rootPa
     albumFromFolder: !taggedAlbum && fallback.albumName !== "Unknown Album",
     trackMbid,
     releaseTrackMbid: normalizeMbid(common.mbReleaseTrackId),
+    isrc: readIsrc(common.isrcs),
     trackArtistName: trackArtistCreditFromTags(common.artist, common.artists),
     trackArtistMbids: artistMbidsFromTag(common.mbArtistId),
     title,
@@ -416,8 +444,8 @@ function buildMetadataRecord(metadata: ScannedMetadata, filePath: string, rootPa
     discNumber,
     albumArtist: artist.taggedAlbumArtist || artist.artistName,
     releaseDate,
-    artistMetadata: { tags: common },
-    albumMetadata: { tags: common },
+    artistMetadata: { tags: nonGenreTags },
+    albumMetadata: { tags: nonGenreTags },
     trackMetadata: { tags: common },
     ...buildRecordQuality(metadata.format),
   };
@@ -690,19 +718,23 @@ function normalizeScanPaths(rootPath: string, filePaths: string[] | null) {
   ];
 }
 
-const trackPerformerStmt = db.prepare<
-  [string | null, string, string, string | null],
+const trackPerformerByIdStmt = db.prepare<
+  [number, string, string, string | null],
   { artist_tag: string }
 >(
   `SELECT artist_tag FROM (
-     SELECT media.path, media.artist_tag FROM library_tracks AS track
-     JOIN library_media_files AS media ON media.track_id = track.id
-     WHERE track.identity_key = ? AND media.available = 1 AND media.artist_tag IS NOT NULL AND media.path <> ?
+     SELECT path, artist_tag FROM library_media_files
+     WHERE track_id = ? AND available = 1 AND artist_tag IS NOT NULL AND path <> ?
      UNION ALL SELECT ?, ?
    ) WHERE artist_tag IS NOT NULL
    ORDER BY path
    LIMIT 1`,
 );
+
+const selectTrackIdentityForScanStmt = db.prepare<
+  [string],
+  Pick<LibraryTracksRow, "id" | "artist_name">
+>("SELECT id, artist_name FROM library_tracks WHERE identity_key = ?");
 
 const editionTitleStmt = db.prepare<[string | null], Pick<LibraryAlbumsRow, "title">>(
   `SELECT title FROM library_albums
@@ -743,10 +775,6 @@ const existingEditionTrackStmt = db.prepare<
        SELECT 1 FROM json_each(album.metadata_json, '$.trackList.recordings') WHERE value = track.mbid
      )
    LIMIT 1`,
-);
-
-const trackCreditedStmt = db.prepare(
-  "SELECT 1 FROM library_tracks WHERE identity_key = ? AND artist_name IS NOT NULL",
 );
 
 // A root with nothing in it is a drive that is not connected, so its files
@@ -846,14 +874,18 @@ function findListedTrackForScan(
 }
 
 function resolveIndexedTrackTitle(
-  albumId: number,
+  album: Pick<LibraryAlbumsRow, "id" | "metadata_json">,
   trackKey: string | null,
   record: ReturnType<typeof buildMetadataRecord>,
   listedTrack: ReturnType<typeof findListedTrackForScan>,
 ) {
   if (listedTrack && trackKey !== record.trackKey) return listedTrack.title;
   const adoptedTrackTitle =
-    trackKey === record.trackKey ? editionTrackTitleStmt.get(albumId, trackKey)?.title : null;
+    trackKey === record.trackKey &&
+    album.metadata_json &&
+    album.metadata_json.includes('"requestedRelease"')
+      ? editionTrackTitleStmt.get(album.id, trackKey)?.title
+      : null;
   if (adoptedTrackTitle && !isUnknownTitle(adoptedTrackTitle)) return adoptedTrackTitle;
   return record.title;
 }
@@ -894,12 +926,59 @@ function canSkipUnchangedMediaFile(
   );
 }
 
+const misnamedPerformerStmt = db.prepare<
+  [number, string, string],
+  Pick<LibraryArtistsRow, "identity_key">
+>(
+  `SELECT artist.identity_key
+   FROM library_media_files AS media
+   JOIN library_albums AS album ON album.id = media.album_id
+   JOIN library_artists AS artist ON artist.id = album.artist_id
+   JOIN library_tracks AS track ON track.id = media.track_id
+   WHERE media.id = ? AND artist.mbid = ? AND artist.name = ?
+     AND track.artist_mbid = artist.mbid
+     AND (NOT json_valid(artist.metadata_json) OR json_extract(artist.metadata_json, '$.mbidSource') IS NOT 'manual')`,
+);
+
+// Older scans paired the album artist's name with the performer's ID. Repair
+// that exact pairing before name lookup can attach the album to it again.
+function repairMisnamedPerformer(
+  record: ReturnType<typeof buildMetadataRecord>,
+  existing: ReturnType<typeof getLibraryMediaFile>,
+  syncSearch: boolean,
+) {
+  const [mbid] = record.trackArtistMbids;
+  const name = record.trackArtistName;
+  if (
+    !existing?.album_id ||
+    record.artistMbid ||
+    !mbid ||
+    record.trackArtistMbids.length !== 1 ||
+    !name ||
+    name !== existing.artist_tag ||
+    UNKNOWN_ARTIST_TAG.test(name) ||
+    COMBINED_ARTIST_CREDIT_PATTERN.test(name)
+  )
+    return;
+  const performer = misnamedPerformerStmt.get(existing.id, mbid, record.albumArtist);
+  if (performer) {
+    upsertLibraryArtist({
+      identityKey: performer.identity_key,
+      mbid,
+      name,
+      overwriteName: true,
+      syncSearch,
+    });
+  }
+}
+
 function upsertIndexedArtistAndAlbum(
   record: ReturnType<typeof buildMetadataRecord>,
   existing: ReturnType<typeof getLibraryMediaFile>,
   effectiveSyncSearch: boolean,
   legacyAlbumIds: Set<number>,
 ) {
+  repairMisnamedPerformer(record, existing, effectiveSyncSearch);
   const useLeadArtist = record.leadArtistNameResolved || hasLibraryArtistByKey(record.artistKey);
   const artist = upsertLibraryArtist({
     identityKey: useLeadArtist
@@ -919,7 +998,10 @@ function resolveAlbumRowTitle(
   fallbackTitle: string,
 ) {
   if (target.namedAlbum?.title) return target.namedAlbum.title;
-  return editionTitleStmt.get(target.albumKey)?.title || fallbackTitle;
+  if (target.albumKey?.startsWith("release-group:")) {
+    return editionTitleStmt.get(target.albumKey)?.title || fallbackTitle;
+  }
+  return fallbackTitle;
 }
 
 function upsertIndexedAlbumRow(params: {
@@ -946,30 +1028,41 @@ function upsertIndexedAlbumRow(params: {
   return album;
 }
 
+function resolveIndexedTrackArtistName(
+  trackKey: string | null,
+  filePath: string,
+  record: ReturnType<typeof buildMetadataRecord>,
+) {
+  const existingTrack = trackKey ? selectTrackIdentityForScanStmt.get(trackKey) : undefined;
+  const performerTag = existingTrack
+    ? trackPerformerByIdStmt.get(
+        existingTrack.id,
+        filePath,
+        filePath,
+        record.trackArtistName || null,
+      )?.artist_tag
+    : record.trackArtistName || undefined;
+  return performerTag ?? (existingTrack?.artist_name != null ? null : record.artistName);
+}
+
 function upsertIndexedTrackRow(params: {
   source: string;
   filePath: string;
-  albumId: number;
+  album: Pick<LibraryAlbumsRow, "id" | "metadata_json">;
   record: ReturnType<typeof buildMetadataRecord>;
   listedTrack: ReturnType<typeof findListedTrackForScan>;
   trackKey: string | null;
   downloadedByAurral: boolean;
   effectiveSyncSearch: boolean;
 }) {
-  const { source, filePath, albumId, record, listedTrack, trackKey, effectiveSyncSearch } = params;
-  const performerTag = trackPerformerStmt.get(
-    trackKey,
-    filePath,
-    filePath,
-    record.trackArtistName || null,
-  )?.artist_tag;
-  const artistName = performerTag ?? (trackCreditedStmt.get(trackKey) ? null : record.artistName);
+  const { source, filePath, album, record, listedTrack, trackKey, effectiveSyncSearch } = params;
+  const artistName = resolveIndexedTrackArtistName(trackKey, filePath, record);
   const monitored =
     source === "readonly" ? false : source !== "aurral" || params.downloadedByAurral;
   return upsertLibraryTrack({
     identityKey: trackKey,
     mbid: listedTrack?.mbid || record.trackMbid,
-    title: resolveIndexedTrackTitle(albumId, trackKey, record, listedTrack),
+    title: resolveIndexedTrackTitle(album, trackKey, record, listedTrack),
     artistName,
     artistMbids: record.trackArtistMbids.length ? record.trackArtistMbids : null,
     metadata: {
@@ -1004,19 +1097,27 @@ function persistIndexedAlbumAndTrack(params: {
   const track = upsertIndexedTrackRow({
     source: params.source,
     filePath: params.filePath,
-    albumId: album.id,
+    album,
     record: params.record,
     listedTrack: params.listedTrack,
     trackKey: params.trackKey,
     downloadedByAurral: params.downloadedByAurral,
-    effectiveSyncSearch: params.effectiveSyncSearch,
+    effectiveSyncSearch: false,
   });
+  const monitored =
+    params.source === "readonly" ? false : params.source !== "aurral" || params.downloadedByAurral;
   linkLibraryAlbumTrack({
     albumId: album.id,
     trackId: track.id,
     discNumber: params.record.discNumber,
     trackNumber: params.record.trackNumber,
-    keepPosition: true,
+    monitored,
+    position:
+      !album.mbid &&
+      !album.release_group_mbid &&
+      !album.metadata_json?.includes('"requestedRelease"')
+        ? { fromFile: params.filePath }
+        : "keep",
     syncSearch: params.effectiveSyncSearch,
   });
   const media = upsertLibraryMediaFile({
@@ -1151,6 +1252,23 @@ function followExistingFileBeforeUpsert(
   return followLibraryFileIdentity(existing, params);
 }
 
+function finishRefiledLibraryFile(
+  source: string,
+  before: ReturnType<typeof followLibraryFileIdentity> | null,
+  next: { albumId: number; trackId: number },
+) {
+  if (!before) return;
+  if (source !== "flow" && source !== "friend") {
+    flowPlaylistConfig.moveRefiledLibraryFileReferences({
+      fromTrackId: before.currentTrackId,
+      fromAlbumId: before.currentAlbumId,
+      toTrackId: next.trackId,
+      toAlbumId: next.albumId,
+    });
+  }
+  releaseLibraryFileRows(before, next);
+}
+
 function recordLegacyMove(
   legacyMoves: Parameters<typeof splitLegacyKeyedLibraryRows>[0],
   existing: ReturnType<typeof getLibraryMediaFile>,
@@ -1203,6 +1321,10 @@ export async function scanMusicRoot(options: Partial<ScanOptions> = {}) {
     null;
   let pendingParsedCount = 0;
   let effectiveSyncSearch = setup.effectiveSyncSearch;
+  const markDeferredSearchSync = () => {
+    effectiveSyncSearch = false;
+    if (options.searchState) options.searchState.synced = false;
+  };
   const recordFileFailure = (filePath: string, error: unknown) => {
     result.filesFailed += 1;
     if (asAppError(error)?.code === "ENOENT") missingFilePaths.add(filePath);
@@ -1259,7 +1381,7 @@ export async function scanMusicRoot(options: Partial<ScanOptions> = {}) {
           listedTrack,
           trackKey,
         });
-        if (before) releaseLibraryFileRows(before, { albumId: album.id, trackId: track.id });
+        finishRefiledLibraryFile(source, before, { albumId: album.id, trackId: track.id });
         recordLegacyMove(legacyMoves, existing, isLegacyPath, legacyArtistId, {
           trackId: track.id,
           albumId: album.id,
@@ -1329,8 +1451,7 @@ export async function scanMusicRoot(options: Partial<ScanOptions> = {}) {
           effectiveSyncSearch &&
           pendingParsedCount > INCREMENTAL_SEARCH_LIMIT
         ) {
-          effectiveSyncSearch = false;
-          if (options.searchState) options.searchState.synced = false;
+          markDeferredSearchSync();
         }
         for (let offset = 0; offset < pendingFiles.length; offset += WRITE_BATCH_SIZE) {
           const chunk = pendingFiles.slice(offset, offset + WRITE_BATCH_SIZE);
@@ -1363,11 +1484,13 @@ export async function scanMusicRoot(options: Partial<ScanOptions> = {}) {
             },
           );
           db.transaction(() => {
+            if (!effectiveSyncSearch) markLibrarySearchIndexDirty();
             for (const item of parsedChunk) {
               if (item.error !== null || !item.record) {
                 recordFileFailure(item.filePath, item.error);
                 continue;
               }
+              if (!existsSync(item.filePath)) continue;
               try {
                 indexSingleFile(item.filePath, item.stat, item.record, item.downloadedByAurral);
               } catch (error) {
@@ -1375,7 +1498,7 @@ export async function scanMusicRoot(options: Partial<ScanOptions> = {}) {
                 recordFileFailure(item.filePath, error);
               }
             }
-          })();
+          }).immediate();
           options.progress?.done(chunk.length);
           if (
             unchangedReads.length >= READ_MARK_BATCH_SIZE ||
@@ -1423,6 +1546,7 @@ export async function scanMusicRoot(options: Partial<ScanOptions> = {}) {
       markLibraryMediaFilesRead(unchangedReads, scanId);
       if (legacyMoves.length > 0) {
         if (options.searchState) options.searchState.synced = false;
+        markLibrarySearchIndexDirty();
         splitLegacyKeyedLibraryRows(legacyMoves);
       }
       if (reconcileLibraryAlbums() > 0) changedFiles.restructured = true;

@@ -5,7 +5,7 @@ import { db } from "../config/db-sqlite.ts";
 import { resolveAurralDataDir } from "../config/data-dir.ts";
 import type { CustomArtworkRow } from "../db/rows.ts";
 import { asAppError } from "../../lib/errors.ts";
-import { inspectImageBuffer, optimizeImageBuffer, warmImageProxy } from "./imageProxyService.ts";
+import { inspectAndOptimizeImageBuffer, warmImageProxy } from "./imageProxyService.ts";
 
 const ARTWORK_DIR = path.join(resolveAurralDataDir(), "custom-artwork");
 const ENTITY_KINDS = new Set(["album", "track", "playlist-track"]);
@@ -20,6 +20,14 @@ const listArtworkStmt = db.prepare<
 >(`
   SELECT entity_id, updated_at FROM custom_artwork
   WHERE entity_kind = ? AND entity_id IN (SELECT value FROM json_each(?))
+`);
+const listAlbumAndTrackArtworkStmt = db.prepare<
+  [string, string],
+  Pick<CustomArtworkRow, "entity_kind" | "entity_id" | "updated_at">
+>(`
+  SELECT entity_kind, entity_id, updated_at FROM custom_artwork
+  WHERE (entity_kind = 'album' AND entity_id IN (SELECT value FROM json_each(?)))
+     OR (entity_kind = 'track' AND entity_id IN (SELECT value FROM json_each(?)))
 `);
 const saveArtworkStmt = db.prepare<[string, string, string, string | null, number]>(`
   INSERT INTO custom_artwork (entity_kind, entity_id, content_type, source_url, updated_at)
@@ -125,8 +133,7 @@ export async function saveCustomArtworkUpload(
     const normalizedContentType = (String(contentType || "").split(";")[0] ?? "")
       .trim()
       .toLowerCase();
-    await inspectImageBuffer(buffer, normalizedContentType);
-    const optimized = await optimizeImageBuffer(buffer, normalizedContentType);
+    const optimized = await inspectAndOptimizeImageBuffer(buffer, normalizedContentType, "cover");
     return writeArtwork(target, optimized.buffer, optimized.contentType);
   });
 }
@@ -135,7 +142,7 @@ export async function saveCustomArtworkUrl(kind: string, id: string | number, so
   return withTargetOperation(kind, id, async (target) => {
     const url = String(sourceUrl || "").trim();
     if (!url) throw new Error("Image URL is required");
-    const cached = await warmImageProxy(url);
+    const cached = await warmImageProxy(url, "cover");
     const buffer = await fs.promises.readFile(cached.imagePath);
     const { contentType } = cached.meta;
     if (!contentType) throw new Error("The image has no known content type");
@@ -165,6 +172,31 @@ export function getCustomArtworkMap(kind: string, ids: (string | number)[]) {
   if (!entityIds.length) return new Map<string, number>();
   const rows = listArtworkStmt.all(entityKind, JSON.stringify(entityIds));
   return new Map(rows.map((row) => [String(row.entity_id), Number(row.updated_at)]));
+}
+
+export function getLibraryCustomArtworkMaps(
+  albumIds: readonly (string | number)[],
+  trackIds: readonly (string | number)[],
+) {
+  const uniqueAlbums = [...new Set(albumIds.map((id) => String(id || "").trim()).filter(Boolean))];
+  const uniqueTracks = [...new Set(trackIds.map((id) => String(id || "").trim()).filter(Boolean))];
+  const albums = new Map<string, number>();
+  const tracks = new Map<string, number>();
+  if (!uniqueAlbums.length && !uniqueTracks.length) return { albums, tracks };
+  if (!uniqueTracks.length) {
+    return { albums: getCustomArtworkMap("album", uniqueAlbums), tracks };
+  }
+  if (!uniqueAlbums.length) {
+    return { albums, tracks: getCustomArtworkMap("track", uniqueTracks) };
+  }
+  for (const row of listAlbumAndTrackArtworkStmt.all(
+    JSON.stringify(uniqueAlbums),
+    JSON.stringify(uniqueTracks),
+  )) {
+    const target = row.entity_kind === "album" ? albums : tracks;
+    target.set(String(row.entity_id), Number(row.updated_at));
+  }
+  return { albums, tracks };
 }
 
 export function getCustomArtworkRevision(kind: string) {

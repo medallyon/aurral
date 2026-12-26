@@ -26,20 +26,33 @@ const readHostedLoungeId = () => {
   }
 };
 
-function loungeTrackToQueueInput(track: LoungeTrack): QueueTrackInput | null {
-  if (!track.libraryAlbumId || !track.libraryTrackId) return null;
+function loungeTrackToQueueInput(track: LoungeTrack, loungeId: string): QueueTrackInput | null {
+  let id: string;
+  let src: string;
+  let artwork: string | null;
+  if (track.libraryAlbumId && track.libraryTrackId) {
+    id = String(track.libraryTrackId);
+    src = buildAuthenticatedApiUrl(
+      `/library/stream/${track.libraryAlbumId}/${track.libraryTrackId}`,
+    );
+    artwork = track.artworkUrl || `/api/library/artwork/album/${track.libraryAlbumId}`;
+  } else if (track.guestStreamable) {
+    id = track.entryId;
+    src = buildAuthenticatedApiUrl(
+      `/lounge/${encodeURIComponent(loungeId)}/stream/${encodeURIComponent(track.entryId)}`,
+    );
+    artwork = track.artworkUrl || null;
+  } else {
+    return null;
+  }
   return {
     entryId: track.entryId,
-    id: String(track.libraryTrackId),
+    id,
     title: track.title,
     artist: track.artist,
     album: track.album,
-    src: buildAuthenticatedApiUrl(
-      `/library/stream/${track.libraryAlbumId}/${track.libraryTrackId}`,
-    ),
-    artwork: resolveAuthenticatedApiAssetUrl(
-      track.artworkUrl || `/api/library/artwork/album/${track.libraryAlbumId}`,
-    ),
+    src,
+    artwork: artwork ? resolveAuthenticatedApiAssetUrl(artwork) : null,
     durationMs: track.durationMs,
     libraryTrackId: track.libraryTrackId,
     libraryAlbumId: track.libraryAlbumId,
@@ -57,10 +70,13 @@ function buildHostStatePayload(
   audio: ReturnType<typeof useAudioQueue>,
 ) {
   const queue = audio.upcoming
-    .filter(({ track }) => !isAutoplayEntry(track))
+    .filter(({ track }) => !track.isPreview && !isAutoplayEntry(track))
     .slice(0, 100)
     .map(({ track }) => queueEntryToLoungeInput(track));
-  const currentTrack = audio.currentTrack ? queueEntryToLoungeInput(audio.currentTrack) : null;
+  const currentTrack =
+    audio.currentTrack && !audio.currentTrack.isPreview
+      ? queueEntryToLoungeInput(audio.currentTrack)
+      : null;
   const fingerprint = JSON.stringify({
     l: loungeId,
     s: wsClientId,
@@ -127,7 +143,7 @@ function loadListenerTrack(
   track: LoungeTrack,
   clockOffsetMs: number,
 ) {
-  const queueInput = loungeTrackToQueueInput(track);
+  const queueInput = loungeTrackToQueueInput(track, active.id);
   if (!queueInput) return false;
   audio.setPlaybackRate(1);
   audio.playTrack(queueInput, {
@@ -247,7 +263,7 @@ export default function LoungeActiveSync({
       }
       ingestedGuestEntriesRef.current.add(track.entryId);
       if (existingIds.has(track.entryId)) continue;
-      const mapped = loungeTrackToQueueInput(track);
+      const mapped = loungeTrackToQueueInput(track, lounge.id);
       if (mapped) toAdd.push(mapped);
     }
     if (toAdd.length > 0) {
@@ -304,7 +320,7 @@ export default function LoungeActiveSync({
     () =>
       hostSyncReady
         ? audio.upcoming
-            .filter(({ track }) => !isAutoplayEntry(track))
+            .filter(({ track }) => !track.isPreview && !isAutoplayEntry(track))
             .map(({ track }) => track.entryId)
             .join(",")
         : "",

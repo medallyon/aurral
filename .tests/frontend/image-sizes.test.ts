@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "vite-plus/test";
-import { imageSizes, originalImage, resizedImageWidth } from "../../lib/imageSizes.ts";
+import {
+  imageSizes,
+  originalImage,
+  preferredImage,
+  resizedImageWidth,
+} from "../../lib/imageSizes.ts";
 
 const urlsByWidth = (url: string) =>
   Object.fromEntries(imageSizes(url).map((size) => [size.width, size.url]));
@@ -18,6 +23,28 @@ test("artwork from fanart, Deezer, the Lidarr image cache, AudioDB artist photos
       500: "https://cdn-images.dzcdn.net/images/artist/638e69b9/500x500-000000-80-0-0.jpg",
       1000: "https://cdn-images.dzcdn.net/images/artist/638e69b9/1000x1000-000000-80-0-0.jpg",
     },
+  );
+  assert.deepEqual(
+    urlsByWidth(
+      "https://coverartarchive.org/release/90ddfa72-e8c5-4f13-b021-5bd022fdab61/42063668060-1200.jpg",
+    ),
+    {
+      250: "https://caa.aurral.org/release/90ddfa72-e8c5-4f13-b021-5bd022fdab61/42063668060-250.jpg",
+      500: "https://caa.aurral.org/release/90ddfa72-e8c5-4f13-b021-5bd022fdab61/42063668060-500.jpg",
+      1200: "https://caa.aurral.org/release/90ddfa72-e8c5-4f13-b021-5bd022fdab61/42063668060-1200.jpg",
+    },
+  );
+  assert.equal(
+    preferredImage(
+      "https://coverartarchive.org/release/90ddfa72-e8c5-4f13-b021-5bd022fdab61/42063668060-1200.jpg",
+    ),
+    "https://caa.aurral.org/release/90ddfa72-e8c5-4f13-b021-5bd022fdab61/42063668060-1200.jpg",
+  );
+  assert.equal(
+    originalImage(
+      "https://caa.aurral.org/release/90ddfa72-e8c5-4f13-b021-5bd022fdab61/42063668060-500.jpg",
+    ),
+    "https://coverartarchive.org/release/90ddfa72-e8c5-4f13-b021-5bd022fdab61/42063668060.jpg",
   );
   assert.deepEqual(urlsByWidth("https://coverartarchive.org/release/r/1-1200.jpg"), {
     250: "https://coverartarchive.org/release/r/1-250.jpg",
@@ -70,22 +97,26 @@ test("artwork from fanart, Deezer, the Lidarr image cache, AudioDB artist photos
   assert.deepEqual(urlsByWidth("/api/library/albums/42/cover?v=ab12cd34ef56"), {
     128: "/api/library/albums/42/cover?v=ab12cd34ef56&w=128",
     256: "/api/library/albums/42/cover?v=ab12cd34ef56&w=256",
-    512: "/api/library/albums/42/cover?v=ab12cd34ef56",
+    512: "/api/library/albums/42/cover?v=ab12cd34ef56&w=512",
+    1000: "/api/library/albums/42/cover?v=ab12cd34ef56",
   });
   assert.deepEqual(urlsByWidth("/api/library/artists/7/cover"), {
     128: "/api/library/artists/7/cover?w=128",
     256: "/api/library/artists/7/cover?w=256",
-    512: "/api/library/artists/7/cover",
+    512: "/api/library/artists/7/cover?w=512",
+    1000: "/api/library/artists/7/cover",
   });
   assert.deepEqual(urlsByWidth("/api/library/artwork/album/42?v=99"), {
     128: "/api/library/artwork/album/42?v=99&w=128",
     256: "/api/library/artwork/album/42?v=99&w=256",
-    512: "/api/library/artwork/album/42?v=99",
+    512: "/api/library/artwork/album/42?v=99&w=512",
+    1000: "/api/library/artwork/album/42?v=99",
   });
   assert.deepEqual(urlsByWidth("/api/playlists/track-artwork/job-1?v=99"), {
     128: "/api/playlists/track-artwork/job-1?v=99&w=128",
     256: "/api/playlists/track-artwork/job-1?v=99&w=256",
-    512: "/api/playlists/track-artwork/job-1?v=99",
+    512: "/api/playlists/track-artwork/job-1?v=99&w=512",
+    1000: "/api/playlists/track-artwork/job-1?v=99",
   });
   assert.deepEqual(imageSizes("/api/library/albums/42/cover/extra"), []);
   assert.deepEqual(imageSizes("/api/playlists/artwork/p1/preview?title=x"), []);
@@ -126,4 +157,15 @@ test("a requested width rounds up to a size Aurral resizes to, and past the larg
   assert.equal(resizedImageWidth(600), null);
   assert.equal(resizedImageWidth(0), null);
   assert.equal(resizedImageWidth(Number.NaN), null);
+});
+
+test("show artwork uses the provider’s responsive images and keeps the original as a fallback", () => {
+  const url = "https://s1.ticketm.net/dam/a/08d/299fc82d-e360-4a32-be43-38875121308d_";
+  assert.deepEqual(urlsByWidth(url + "SOURCE"), {
+    305: url + "ARTIST_PAGE_3_2.jpg",
+    640: url + "RETINA_PORTRAIT_3_2.jpg",
+    1136: url + "RETINA_LANDSCAPE_16_9.jpg",
+  });
+  assert.equal(originalImage(url + "SOURCE"), url + "SOURCE");
+  assert.deepEqual(imageSizes(url.replace("ticketm.net", "other.example") + "SOURCE"), []);
 });

@@ -1,3 +1,5 @@
+import { FAVORITE_FILTERS } from "../../../../lib/favoriteFilter.ts";
+import { favoritePage } from "../../../services/favoritePage.ts";
 import { Hono, type Context } from "hono";
 import { createFactory } from "hono/factory";
 import * as v from "valibot";
@@ -10,14 +12,18 @@ import { sendFile } from "../../../services/fileResponses.ts";
 import { getLibraryArtwork, type LibraryArtworkKind } from "../../../services/libraryArtwork.ts";
 import { sendViaNode } from "../../shared/sendViaNode.ts";
 import {
+  getLibraryArtistIdentity,
   getLibraryFavoriteTargetKeys,
   getLibraryHome,
   getLibraryPage,
   LIBRARY_VIEW,
 } from "../../../services/libraryQueryService.ts";
+import { getArtistAppearsOnTracks } from "../../../services/queueTracks.ts";
 import {
   getLibraryStars,
+  getLibraryPageStars,
   getLibraryFavorites,
+  getTrackFavorites,
   restoreStars,
   starMany,
   unstarMany,
@@ -39,7 +45,7 @@ import {
   toPublicLibraryPage,
 } from "../../../services/publicLibrary.ts";
 
-export function resolveAvailableOnly(queryValue: unknown) {
+function resolveAvailableOnly(queryValue: unknown) {
   if (queryValue === "true") return true;
   if (queryValue === "false") return false;
   return LIBRARY_VIEW;
@@ -97,6 +103,16 @@ const pageQuery = v.object({
   compact: v.optional(v.string()),
 });
 
+const trackFavoritesQuery = v.object({
+  ids: v.pipe(
+    v.string(),
+    v.maxLength(4250),
+    v.transform((ids) => ids.split(",")),
+    v.array(v.pipe(v.string(), v.digits(), v.toNumber(), v.safeInteger(), v.minValue(1))),
+    v.maxLength(250),
+  ),
+});
+
 const favoritesInput = v.object({
   ids: v.optional(v.array(v.string())),
   starred: v.optional(v.boolean()),
@@ -109,23 +125,17 @@ const restoreInput = v.object({
 });
 
 const homeQuery = v.object({
+  compact: v.optional(v.string()),
   source: v.optional(v.string()),
   limit: v.optional(v.string()),
 });
 
-export function buildLibraryHomePayload(
+function buildLibraryHomePayload(
   user: AppEnv["Variables"]["user"],
-  { source, limit }: { source?: string; limit?: number } = {},
+  options: { source?: string; limit?: number; compact: boolean },
 ) {
-  const stars = getLibraryStars(user);
-  return toPublicLibraryHome(
-    getLibraryHome({
-      source,
-      userId: user?.id ?? null,
-      limit,
-    }),
-    user ? stars.keys : null,
-  );
+  const home = getLibraryHome({ ...options, userId: user?.id ?? null });
+  return toPublicLibraryHome(home, getLibraryPageStars(user, home));
 }
 
 const libraryHome = factory.createHandlers(noCache, validate("query", homeQuery), (c) => {
@@ -139,7 +149,11 @@ const libraryHome = factory.createHandlers(noCache, validate("query", homeQuery)
       return c.json({ error: "limit must be between 1 and 100" }, 400);
     }
     return c.json(
-      buildLibraryHomePayload(c.var.user, { source: query.source, limit: parsedLimit }),
+      buildLibraryHomePayload(c.var.user, {
+        source: query.source,
+        limit: parsedLimit,
+        compact: query.compact === "true",
+      }),
       200,
     );
   } catch (error) {
@@ -169,27 +183,25 @@ const fetchPublicLibraryPage = (
   user: AppEnv["Variables"]["user"],
   parsed: NonNullable<ReturnType<typeof parseLibraryPageQuery>>,
 ) => {
-  const stars = getLibraryStars(user);
-  return toPublicLibraryPage(
-    getLibraryPage({
-      source: query.source,
-      availableOnly: resolveAvailableOnly(query.availableOnly),
-      kind: parsed.kind,
-      page: query.page,
-      pageSize: parsed.pageSize,
-      query: query.query,
-      genre: query.genre,
-      status: query.status,
-      sort: query.sort,
-      direction: query.direction,
-      artistId: query.artistId,
-      albumId: query.albumId,
-      userId: user?.id ?? null,
-      favorites: query.favorite ? stars.favorites : null,
-      includeGenres: !parsed.compact,
-    }),
-    user ? stars.keys : null,
-  );
+  const stars = query.favorite ? getLibraryStars(user) : null;
+  const page = getLibraryPage({
+    source: query.source,
+    availableOnly: resolveAvailableOnly(query.availableOnly),
+    kind: parsed.kind,
+    page: query.page,
+    pageSize: parsed.pageSize,
+    query: query.query,
+    genre: query.genre,
+    status: query.status,
+    sort: query.sort,
+    direction: query.direction,
+    artistId: query.artistId,
+    albumId: query.albumId,
+    userId: user?.id ?? null,
+    favorites: stars?.favorites ?? null,
+    includeGenres: !parsed.compact,
+  });
+  return toPublicLibraryPage(page, user && stars ? stars.keys : getLibraryPageStars(user, page));
 };
 
 const libraryPage = factory.createHandlers(noCache, validate("query", pageQuery), (c) => {
@@ -223,6 +235,21 @@ export default new Hono<AppEnv>()
     if (plays === null) return c.json({ error: "Artist not found" }, 404);
     return c.json({ plays }, 200);
   })
+  .get("/artists/:artistId/appearances", noCache, (c) => {
+    const artist = getLibraryArtistIdentity(Number(c.req.param("artistId")));
+    if (!artist) return c.json({ error: "Artist not found" }, 404);
+    return c.json(
+      {
+        tracks: getArtistAppearsOnTracks({
+          artistId: artist.id,
+          mbid: artist.mbid,
+          name: artist.name,
+          revision: artist.revision,
+        }),
+      },
+      200,
+    );
+  })
   .post("/refresh", requireAuth, validate("json", refreshInput), (c) => {
     const { mode, fresh, albumId, artistId } = c.req.valid("json");
     if (mode === "full" && fresh === true && !albumId && !artistId) forgetUnfinishedFullScan();
@@ -253,6 +280,30 @@ export default new Hono<AppEnv>()
   })
   .get("/home", ...libraryHome)
   .get("/", ...libraryPage)
+  .get(
+    "/favorites/page",
+    requireAuth,
+    requireUserAccount,
+    noCache,
+    validate(
+      "query",
+      v.object({
+        type: v.optional(v.picklist(FAVORITE_FILTERS), "all"),
+        direction: v.optional(v.picklist(["asc", "desc"]), "asc"),
+        page: v.optional(v.string()),
+        pageSize: v.optional(v.string()),
+      }),
+    ),
+    (c) => c.json(favoritePage(c.var.user, c.req.valid("query")), 200),
+  )
+  .get(
+    "/favorites/tracks",
+    requireAuth,
+    requireUserAccount,
+    noCache,
+    validate("query", trackFavoritesQuery),
+    (c) => c.json(getTrackFavorites(c.var.user, c.req.valid("query").ids), 200),
+  )
   .get("/favorites", requireAuth, noCache, (c) => {
     const { library, ...favorites } = getLibraryFavorites(c.var.user);
     return c.json({ ...favorites, library: toPublicLibrary(library) }, 200);

@@ -5,9 +5,9 @@ export const LOUNGE_MAX_GUEST_QUEUED_PER_USER = 10;
 export const LOUNGE_ACCESS_CODE_LENGTH = 4;
 export const LOUNGE_COLOR_SLOTS = [1, 2, 3, 4, 5, 6] as const;
 
-export const LOUNGE_DRIFT_NUDGE_MIN_MS = 80;
-export const LOUNGE_DRIFT_SEEK_THRESHOLD_MS = 450;
-export const LOUNGE_DRIFT_MAX_RATE_DELTA = 0.03;
+const LOUNGE_DRIFT_NUDGE_MIN_MS = 80;
+const LOUNGE_DRIFT_SEEK_THRESHOLD_MS = 450;
+const LOUNGE_DRIFT_MAX_RATE_DELTA = 0.03;
 
 export type LoungeColorSlot = (typeof LOUNGE_COLOR_SLOTS)[number];
 
@@ -51,7 +51,7 @@ export type LoungePlaybackState = {
   updatedAtMs: number;
 };
 
-export type LoungeSummaryTrack = {
+type LoungeSummaryTrack = {
   title: string;
   artist: string;
   album: string;
@@ -85,6 +85,7 @@ export type LoungeSnapshot = {
   inviteUrl?: string | null;
   tunnelState?: string;
   hostClientId?: string | null;
+  browse?: boolean;
 };
 
 export type LoungeGuestSearchResult = {
@@ -95,6 +96,47 @@ export type LoungeGuestSearchResult = {
   artist: string;
   album: string;
   durationMs: number | null;
+};
+
+export type LoungeBrowseArtist = {
+  artistId: number;
+  name: string;
+  albumCount: number;
+};
+
+export type LoungeBrowseAlbum = {
+  albumId: number;
+  artistId: number;
+  title: string;
+  artist: string;
+  year: number | null;
+  trackCount: number;
+};
+
+export type LoungeBrowseTrack = LoungeGuestSearchResult & {
+  discNumber: number | null;
+  trackNumber: number | null;
+};
+
+export type LoungeSearchResponse = {
+  results: LoungeGuestSearchResult[];
+  artists: LoungeBrowseArtist[];
+  albums: LoungeBrowseAlbum[];
+};
+
+export type LoungeAlbumPage = {
+  albums: LoungeBrowseAlbum[];
+  nextOffset: number | null;
+};
+
+export type LoungeArtistPage = {
+  artists: LoungeBrowseArtist[];
+  nextOffset: number | null;
+};
+
+export type LoungeAlbumDetail = {
+  album: LoungeBrowseAlbum;
+  tracks: LoungeBrowseTrack[];
 };
 
 export type LoungeEndReason = "ended" | "kicked" | "host_disconnected";

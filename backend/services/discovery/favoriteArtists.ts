@@ -4,33 +4,34 @@ import { withoutFeaturedArtists } from "../trackMatching/titleText.ts";
 import { resolveTrackPerformer } from "../../../lib/artistCredit.ts";
 import { LIKED_RATING } from "../trackRatings.ts";
 
-const favoriteCreditsStmt = db.prepare<
-  [{ userId: number }],
-  {
-    name: LibraryArtistsRow["name"] | null;
-    mbid: LibraryArtistsRow["mbid"];
-    artist_name: LibraryTracksRow["artist_name"];
-  }
->(`
-  WITH star AS (
-    SELECT entity_kind, entity_key FROM subsonic_stars WHERE user_id = @userId
-    UNION
-    SELECT entity_kind, entity_key FROM subsonic_ratings
-    WHERE user_id = @userId AND rating >= ${LIKED_RATING}
-  )
-  SELECT artist.name, artist.mbid, NULL AS artist_name
-  FROM star
-  JOIN library_artists AS artist ON artist.identity_key = star.entity_key
-  WHERE star.entity_kind = 'artist'
+// A thumbs-up counts like a star.
+const STARRED_OR_LIKED = `(
+  SELECT user_id, entity_kind, entity_key, catalog_json FROM subsonic_stars
   UNION ALL
-  SELECT artist.name, artist.mbid, NULL
-  FROM star
-  JOIN library_albums AS album ON album.identity_key = star.entity_key
-  JOIN library_artists AS artist ON artist.id = album.artist_id
-  WHERE star.entity_kind = 'album'
+  SELECT user_id, entity_kind, entity_key, NULL FROM subsonic_ratings AS rating
+  WHERE rating.rating >= ${LIKED_RATING} AND NOT EXISTS (
+    SELECT 1 FROM subsonic_stars AS s
+    WHERE s.user_id = rating.user_id AND s.entity_kind = rating.entity_kind
+      AND s.entity_key = rating.entity_key
+  )
+)`;
+
+export const FAVORITE_CREDITS_SQL = `
+  SELECT coalesce(artist.name,json_extract(star.catalog_json,'$.name')) AS name,
+         coalesce(artist.mbid,json_extract(star.catalog_json,'$.id')) AS mbid, NULL AS artist_name
+  FROM ${STARRED_OR_LIKED} AS star
+  LEFT JOIN library_artists AS artist ON artist.identity_key = star.entity_key
+  WHERE star.user_id = @userId AND star.entity_kind = 'artist'
+  UNION ALL
+  SELECT coalesce(artist.name,json_extract(star.catalog_json,'$.artistName')),
+         coalesce(artist.mbid,json_extract(star.catalog_json,'$.artistId')), NULL
+  FROM ${STARRED_OR_LIKED} AS star
+  LEFT JOIN library_albums AS album ON album.identity_key = star.entity_key
+  LEFT JOIN library_artists AS artist ON artist.id = album.artist_id
+  WHERE star.user_id = @userId AND star.entity_kind = 'album'
   UNION ALL
   SELECT artist.name, artist.mbid, track.artist_name
-  FROM star
+  FROM ${STARRED_OR_LIKED} AS star
   JOIN library_tracks AS track ON track.identity_key = star.entity_key
   LEFT JOIN library_artists AS artist ON artist.id = (
     SELECT album.artist_id
@@ -40,8 +41,17 @@ const favoriteCreditsStmt = db.prepare<
     ORDER BY album.id
     LIMIT 1
   )
-  WHERE star.entity_kind = 'song'
-`);
+  WHERE star.user_id = @userId AND star.entity_kind = 'song'
+`;
+
+const favoriteCreditsStmt = db.prepare<
+  [{ userId: number }],
+  {
+    name: LibraryArtistsRow["name"] | null;
+    mbid: LibraryArtistsRow["mbid"];
+    artist_name: LibraryTracksRow["artist_name"];
+  }
+>(FAVORITE_CREDITS_SQL);
 
 // A starred song on a compilation counts for its performer, not "Various Artists".
 export const getTopFavoriteArtists = (userId: number, limit: number) => {

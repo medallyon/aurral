@@ -1,7 +1,10 @@
+import { GUEST } from "../../utils/server.ts";
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { usePlaylistArtwork } from "../../hooks/usePlaylistArtwork.ts";
-import { ModalShell } from "../../components/PlaylistModals";
+import type { StaticPlaylist } from "../../utils/playlistStats.ts";
+import { ModalShell, PlaylistFields } from "../../components/PlaylistModals";
+import ArtworkImage from "../../components/ArtworkImage.tsx";
 import { DotLoader } from "../../components/DotLoader";
 import TooltipButton from "../../components/TooltipButton";
 import { Check, Shuffle, Trash2, Upload } from "../../components/icons";
@@ -21,11 +24,17 @@ type CoverDraft =
   | { kind: "original" }
   | { kind: "removed" };
 
+export type PlaylistEdits = Partial<Pick<StaticPlaylist, "name" | "description">>;
+
 type PlaylistEditModalProps = {
-  entry: { id: string; name: string; importSource?: { artworkUrl?: string | null } | null };
+  entry: PlaylistEdits & {
+    id: string;
+    name: string;
+    importSource?: { artworkUrl?: string | null } | null;
+  };
   title: string;
   onClose: () => void;
-  onRename?: (name: string) => Promise<void>;
+  onSaveDetails?: (changes: PlaylistEdits) => Promise<void>;
 };
 
 const PREVIEW_DELAY_MS = 300;
@@ -183,7 +192,13 @@ function PlaylistEditCoverPreview({
   return (
     <div className={`playlist-edit__cover${shuffling ? " is-busy" : ""}`}>
       {visibleSrc ? (
-        <img src={visibleSrc} alt="" onError={() => onImageError(visibleSrc)} />
+        <ArtworkImage
+          src={visibleSrc}
+          alt=""
+          thumbnail={false}
+          loading="eager"
+          onError={() => onImageError(visibleSrc)}
+        />
       ) : (
         <span>{(previewTitle || "?").charAt(0).toUpperCase()}</span>
       )}
@@ -191,17 +206,37 @@ function PlaylistEditCoverPreview({
   );
 }
 
-export function PlaylistEditModal({ entry, title, onClose, onRename }: PlaylistEditModalProps) {
+function usePlaylistEdits(entry: PlaylistEditModalProps["entry"]) {
+  const [draftDetails, setDraftDetails] = useState<PlaylistEdits>({});
+  const name = draftDetails.name ?? entry.name;
+  const description = draftDetails.description ?? entry.description ?? "";
+  const changes: PlaylistEdits = {};
+  if (name.trim() !== entry.name) changes.name = name.trim();
+  if (description.trim() !== (entry.description ?? ""))
+    changes.description = description.trim() || null;
+  const setDetails = (fields: PlaylistEdits) =>
+    setDraftDetails((current) => ({ ...current, ...fields }));
+  return { name, description, changes, setDetails };
+}
+
+export function PlaylistEditModal({
+  entry,
+  title,
+  onClose,
+  onSaveDetails,
+}: PlaylistEditModalProps) {
   const { showSuccess, showError, showInfo } = useToast();
   const { artworkUrlFor, bumpArtwork } = usePlaylistArtwork();
-  const [name, setName] = useState(entry.name);
+  const { name, description, changes, setDetails } = usePlaylistEdits(entry);
   const [previewTitle, setPreviewTitle] = useState(entry.name);
   const [draft, setDraft] = useState<CoverDraft | null>(null);
   const [busy, setBusy] = useState<"shuffle" | "save" | null>(null);
   const [error, setError] = useState("");
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { data: savedPick = null } = useQuery({
+    enabled: !GUEST,
     queryKey: ["playlists", "artwork-pick", entry.id],
     queryFn: () =>
       parseResponse(artwork.pick.$get({ param: artworkParam(entry.id) })).then(
@@ -272,8 +307,8 @@ export function PlaylistEditModal({ entry, title, onClose, onRename }: PlaylistE
     setDraft({ kind: "upload", file, url: URL.createObjectURL(file) });
   };
 
-  const commitChanges = async (nextName: string, renamed: boolean, cover: CoverDraft | null) => {
-    if (renamed && onRename) await onRename(nextName);
+  const commitChanges = async (changes: PlaylistEdits, cover: CoverDraft | null) => {
+    if (Object.keys(changes).length) await onSaveDetails?.(changes);
     if (!cover) return;
     const result = await commitCover(entry.id, cover);
     bumpArtwork(entry.id);
@@ -284,15 +319,13 @@ export function PlaylistEditModal({ entry, title, onClose, onRename }: PlaylistE
 
   const save = async () => {
     if (busy) return;
-    const nextName = name.trim();
-    if (!nextName) return setError("Name is required");
-    const renamed = onRename !== undefined && nextName !== entry.name;
-    const cover = resolvePendingCover(draft, renamed, savedPick);
-    if (!renamed && !cover) return onClose();
+    if (!name.trim()) return setError("Name is required");
+    const cover = resolvePendingCover(draft, changes.name !== undefined, savedPick);
+    if (!Object.keys(changes).length && !cover) return onClose();
     setBusy("save");
     setError("");
     try {
-      await commitChanges(nextName, renamed, cover);
+      await commitChanges(changes, cover);
       showSuccess("Changes saved");
       onClose();
     } catch (err) {
@@ -306,6 +339,7 @@ export function PlaylistEditModal({ entry, title, onClose, onRename }: PlaylistE
   return (
     <ModalShell
       open
+      initialFocusRef={nameRef}
       title={title}
       className="playlist-modal--edit"
       onClose={onClose}
@@ -331,13 +365,6 @@ export function PlaylistEditModal({ entry, title, onClose, onRename }: PlaylistE
         </>
       }
     >
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/*"
-        className="flow-page__hidden-input"
-        onChange={handleFileChange}
-      />
       <div className="playlist-edit">
         <PlaylistEditCoverPreview
           visibleSrc={visibleSrc}
@@ -345,35 +372,42 @@ export function PlaylistEditModal({ entry, title, onClose, onRename }: PlaylistE
           shuffling={busy === "shuffle"}
           onImageError={setFailedSrc}
         />
-        <PlaylistEditTools
-          disabled={disabled}
-          generatedStyle={generated?.style}
-          originalUrl={originalUrl}
-          isOriginalDraft={draft?.kind === "original"}
-          hasVisibleCover={Boolean(visibleSrc)}
-          onShuffle={() => void shuffle(generated?.style ?? "artist")}
-          onToggleStyle={() => void toggleStyle()}
-          onUploadClick={() => fileInputRef.current?.click()}
-          onSelectOriginal={() => setDraft({ kind: "original" })}
-          onRemove={() => setDraft({ kind: "removed" })}
-        />
-        {onRename ? (
-          <input
-            type="text"
-            value={name}
-            onChange={(event) => {
-              setName(event.target.value);
+        {!GUEST && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              className="flow-page__hidden-input"
+              onChange={handleFileChange}
+            />
+
+            <PlaylistEditTools
+              disabled={disabled}
+              generatedStyle={generated?.style}
+              originalUrl={originalUrl}
+              isOriginalDraft={draft?.kind === "original"}
+              hasVisibleCover={Boolean(visibleSrc)}
+              onShuffle={() => void shuffle(generated?.style ?? "artist")}
+              onToggleStyle={() => void toggleStyle()}
+              onUploadClick={() => fileInputRef.current?.click()}
+              onSelectOriginal={() => setDraft({ kind: "original" })}
+              onRemove={() => setDraft({ kind: "removed" })}
+            />
+          </>
+        )}
+        {onSaveDetails ? (
+          <PlaylistFields
+            nameRef={nameRef}
+            name={name}
+            description={description}
+            onNameChange={(name) => {
+              setDetails({ name });
               if (error) setError("");
             }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                void save();
-              }
-            }}
-            className="input input--tall"
-            aria-label="Name"
-            autoFocus
+            onDescriptionChange={(description) => setDetails({ description })}
+            onSubmit={save}
+            disabled={disabled}
           />
         ) : null}
         {error ? <p className="artist-error-text">{error}</p> : null}

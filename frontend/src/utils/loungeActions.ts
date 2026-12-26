@@ -9,6 +9,17 @@ function toPositiveInt(value: string | number | null | undefined): number | null
   return Number.isSafeInteger(num) && num > 0 ? num : null;
 }
 
+function playlistJobIdFromSrc(src: string | null | undefined): string | null {
+  if (!src) return null;
+  try {
+    const pathname = new URL(src, "http://localhost").pathname;
+    const match = /^\/(?:api\/)?playlists\/stream\/([^/]+)$/.exec(pathname);
+    return match?.[1] ? decodeURIComponent(match[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function queueEntryToLoungeInput(track: QueueEntry) {
   return {
     entryId: track.entryId,
@@ -22,6 +33,7 @@ export function queueEntryToLoungeInput(track: QueueEntry) {
     libraryTrackId: toPositiveInt(track.libraryTrackId),
     libraryAlbumId: toPositiveInt(track.libraryAlbumId),
     libraryArtistId: toPositiveInt(track.libraryArtistId),
+    playlistJobId: playlistJobIdFromSrc(track.src),
     trackMbid: track.trackMbid ?? null,
     albumMbid: track.albumMbid ?? null,
     artistMbid: track.artistMbid ?? null,
@@ -40,10 +52,13 @@ export async function createLoungeSession(audio: {
     throw new Error("Waiting for server connection. Try again in a moment.");
   }
   const queuedTracks = audio.upcoming
-    .filter(({ track }) => !isAutoplayEntry(track))
+    .filter(({ track }) => !track.isPreview && !isAutoplayEntry(track))
     .slice(0, 100)
     .map(({ track }) => queueEntryToLoungeInput(track));
-  const currentTrack = audio.currentTrack ? queueEntryToLoungeInput(audio.currentTrack) : null;
+  const currentTrack =
+    audio.currentTrack && !audio.currentTrack.isPreview
+      ? queueEntryToLoungeInput(audio.currentTrack)
+      : null;
   const { lounge } = await parseResponse(
     loungeClient.$post({
       json: {
@@ -127,4 +142,16 @@ export async function enqueueLoungeTrack(id: string, albumId: number, trackId: n
     }),
   );
   return lounge;
+}
+
+export async function enqueueLoungeTracks(
+  id: string,
+  tracks: { albumId: number; trackId: number }[],
+) {
+  return parseResponse(
+    loungeClient[":id"].queue.batch.$post({
+      param: { id },
+      json: { tracks },
+    }),
+  );
 }

@@ -25,6 +25,7 @@ export const UNIFIED_FILTER_OPTIONS = [
   { value: "singles", label: "Singles and EPs" },
   { value: "artists", label: "Artists" },
   { value: "playlists", label: "Playlists" },
+  { value: "labels", label: "Labels" },
 ] as const;
 
 export type UnifiedFilter = (typeof UNIFIED_FILTER_OPTIONS)[number]["value"];
@@ -76,7 +77,7 @@ interface SearchArtist {
   foreignArtistId?: string | null;
 }
 
-export function isAlbumCompilation(album: SearchAlbum | null | undefined) {
+function isAlbumCompilation(album: SearchAlbum | null | undefined) {
   return (
     album?.primaryType === "Compilation" || (album?.secondaryTypes || []).includes("Compilation")
   );

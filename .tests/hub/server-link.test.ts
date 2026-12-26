@@ -26,7 +26,6 @@ const [
   browse,
   friends,
   playEvents,
-  inbox,
   { app },
 ] = await setupIsolatedBackend(
   "server-link",
@@ -40,7 +39,6 @@ const [
   () => import("../../backend/services/discovery/browsePlaylists.ts"),
   () => import("../../backend/services/hubFriends.ts"),
   () => import("../../backend/services/playEventService.ts"),
-  () => import("../../backend/services/inboxService.ts"),
   () => import("../../backend/app.ts"),
 );
 afterAll(async () => {
@@ -225,7 +223,9 @@ test("a public playlist reaches the shelf and its copies, stays fresh, and leave
   assert.equal((await published.communityPlaylist(listed?.id ?? "")).manifest.title, "Later night");
   const viewer = userOps.getUserById(admin.id) || undefined;
   assert.ok(viewer);
-  const [card] = await browse.getCommunityPlaylists();
+  const {
+    playlists: [card],
+  } = await browse.getCommunityPlaylists();
   const page = await browse.getBrowsePlaylist(viewer, "community", listed?.id ?? "");
   assert.equal(page.artworkUrl, card?.artworkUrl);
   assert.deepEqual(
@@ -261,7 +261,29 @@ test("a public playlist reaches the shelf and its copies, stays fresh, and leave
   assert.equal((await setPublic("DELETE", mine.id)).status, 200);
   accounts(true);
   assert.equal((await setPublic("PUT", synced.id)).status, 409);
+  const { upsertLibraryArtist, upsertLibraryAlbum } =
+    await import("../../backend/services/libraryMediaStore.ts");
+  const artist = upsertLibraryArtist({
+    identityKey: "band",
+    name: "Band",
+    metadata: { genres: ["Jazz", "Lee's private label"] },
+  });
+  upsertLibraryAlbum({
+    identityKey: "lp",
+    releaseGroupMbid: track.albumMbid,
+    artistId: artist.id,
+    title: "Songs",
+    releaseDate: "1963",
+  });
+  flowPlaylistConfig.updateStaticPlaylist(second.id, {
+    tracks: [track, { ...track, trackName: "Encore" }],
+  });
   assert.equal((await setPublic("PUT", second.id)).status, 200);
+  assert.deepEqual((await published.communityShelf())[0]?.style, {
+    genres: ["jazz"],
+    decades: [1960],
+    eras: [{ genre: "jazz", decade: 1960 }],
+  });
   await syncStaticPlaylistImportHere({
     playlistId: copy.id,
     user: userOps.getUserById(admin.id) || undefined,
@@ -370,53 +392,6 @@ test("linked users add each other as friends, and a failing aurral.org changes n
   assert.equal(hubCalls, 0);
 });
 
-test("friend requests and acceptances reach the Inbox at most every 15 minutes and leave once answered", async () => {
-  const ana = userOps.createUser("ana", "hash");
-  const ben = userOps.createUser("ben", "hash");
-  assert.ok(ana && ben);
-  for (const [user, account, handle] of [
-    [ana, "account-5", "ana_k"],
-    [ben, "account-6", "ben_k"],
-  ] as const) {
-    const pending = await link.startHubLink(user);
-    await approve(pending.state === "pending" ? pending.code : "", account, handle);
-    await link.hubLinkStatus(user.id);
-  }
-  const notices = (userId: number) =>
-    inbox.getInboxForUser(userId).items.map((item) => `${item?.title} ${item?.subtitle}`);
-  let clock = Date.now();
-  const time = vi.spyOn(Date, "now").mockImplementation(() => clock);
-  const check = async (userId: number) => {
-    clock += 15 * 60_000;
-    await friends.refreshFriendNotices(userId);
-  };
-
-  await friends.addFriend(ana.id, "ben_k");
-  await check(ben.id);
-  assert.deepEqual(notices(ben.id), ["@ana_k Wants to be friends"]);
-  hubCalls = 0;
-  clock += 60_000;
-  await friends.refreshFriendNotices(ben.id);
-  assert.equal(hubCalls, 0);
-
-  await friends.removeFriend(ana.id, "ben_k");
-  await check(ben.id);
-  assert.deepEqual(notices(ben.id), []);
-
-  await friends.addFriend(ana.id, "ben_k");
-  await check(ben.id);
-  await friends.addFriend(ben.id, "ana_k");
-  assert.deepEqual(notices(ben.id), []);
-  await check(ana.id);
-  await check(ben.id);
-  assert.deepEqual(notices(ana.id), ["@ben_k Accepted your friend request"]);
-  assert.deepEqual(notices(ben.id), []);
-
-  link.forgetHubLink(ana.id);
-  assert.deepEqual(notices(ana.id), []);
-  time.mockRestore();
-});
-
 test("friends' tracks for Blends arrive while both share and leave with sharing or the friendship", async () => {
   const cara = userOps.createUser("cara", "hash");
   const dev = userOps.createUser("dev", "hash");
@@ -466,7 +441,7 @@ test("friends' tracks for Blends arrive while both share and leave with sharing 
   assert.deepEqual(stored(dev.id), caras);
 
   await friends.shareListening(cara.id, false);
-  await friends.refreshFriendNotices(dev.id);
+  await friends.friendLists(dev.id);
   assert.deepEqual(stored(dev.id), []);
   await friends.shareListening(cara.id, true);
   await friends.shareAllTopPlays();
@@ -495,12 +470,10 @@ test("sharing sends now playing and top plays, Off clears aurral.org, and relink
     albumMbid: "6e335887-60ba-38f0-95af-fae7774336bf",
   };
   const reckoner = "b5a8e5b4-ed5f-4e3c-9a3f-1d2e3c4b5a69";
-  const now = Date.now();
-  const todayUtcStart = Date.UTC(
-    new Date(now).getUTCFullYear(),
-    new Date(now).getUTCMonth(),
-    new Date(now).getUTCDate(),
-  );
+  // Streaks count local days, so plays spread across midnight would make two.
+  const yesterdayNoon = new Date();
+  yesterdayNoon.setDate(yesterdayNoon.getDate() - 1);
+  yesterdayNoon.setHours(12, 0, 0, 0);
   for (const [index, title] of ["Reckoner", "Reckoner", "Nude"].entries()) {
     playEvents.recordPlayEvent(lee.id, {
       trackId: title,
@@ -509,7 +482,7 @@ test("sharing sends now playing and top plays, Off clears aurral.org, and relink
       album: "In Rainbows",
       ...mbids,
       trackMbid: title === "Reckoner" ? reckoner : "local-7",
-      playedAt: Math.max(todayUtcStart, now - (index + 1) * 600_000),
+      playedAt: yesterdayNoon.getTime() + index * 600_000,
       source: "native-player",
     });
   }
@@ -578,6 +551,20 @@ test("sharing sends now playing and top plays, Off clears aurral.org, and relink
   await revoked(1);
 });
 
+test("a crafted base path never sends sign-in to another site", async () => {
+  const anonApp = signedInAs(undefined).route("/", api);
+  const landing = async (basePath: string) => {
+    const response = await anonApp.request(
+      `/auth/hub/login?base_path=${encodeURIComponent(basePath)}`,
+    );
+    assert.equal(response.status, 302);
+    return new URL(response.headers.get("location") ?? "", "http://aurral.test");
+  };
+  for (const basePath of ["//example.com", "/\\example.com", "/\t/example.com", "/\t\\example.com"])
+    assert.equal((await landing(basePath)).href.split("#")[0], "http://aurral.test/sso/complete");
+  assert.equal((await landing("/music/")).pathname, "/music/sso/complete");
+});
+
 test("direct hub sign-in enables on new links, preserves legacy opt-out, verifies the live link and browser cookie, and sets recent auth", async () => {
   const { resetHubSignInStateForTests } = await import("../../backend/services/hubSignIn.ts");
   const { createSession, getSessionByToken } =
@@ -589,6 +576,7 @@ test("direct hub sign-in enables on new links, preserves legacy opt-out, verifie
     hubSignInEnabled?: boolean;
   };
   assert.equal(bootstrapUnlinked.hubSignInEnabled, false);
+  assert.equal("hubSignInOrigin" in bootstrapUnlinked, false);
 
   const pending = await link.startHubLink(lee);
   await approve(pending.state === "pending" ? pending.code : "", "account-signin", "lee_signin");
@@ -598,8 +586,10 @@ test("direct hub sign-in enables on new links, preserves legacy opt-out, verifie
 
   const bootstrapAfterLink = (await (await anonApp.request("/health/bootstrap")).json()) as {
     hubSignInEnabled?: boolean;
+    hubSignInOrigin?: string;
   };
   assert.equal(bootstrapAfterLink.hubSignInEnabled, true);
+  assert.equal(bootstrapAfterLink.hubSignInOrigin, HUB);
 
   // Legacy links created before link=sign-in stay opt-in until explicitly enabled.
   db.prepare<[number]>("UPDATE hub_links SET allow_sign_in = 0 WHERE user_id = ?").run(lee.id);
@@ -624,6 +614,7 @@ test("direct hub sign-in enables on new links, preserves legacy opt-out, verifie
     })
   ).json()) as { hubSignInEnabled?: boolean };
   assert.equal("hubSignInEnabled" in authedBootstrap, false);
+  assert.equal("hubSignInOrigin" in authedBootstrap, false);
 
   const loginStart = await anonApp.request("http://192.168.1.50:3009/auth/hub/login", {
     headers: { host: "192.168.1.50:3009" },
@@ -653,9 +644,10 @@ test("direct hub sign-in enables on new links, preserves legacy opt-out, verifie
   assert.equal(wrongBrowser.status, 302);
   assert.match(wrongBrowser.headers.get("location") ?? "", /#error=/);
 
-  const loginStart2 = await anonApp.request("http://192.168.1.50:3009/auth/hub/login", {
-    headers: { host: "192.168.1.50:3009" },
-  });
+  const loginStart2 = await anonApp.request(
+    "http://192.168.1.50:3009/auth/hub/login?base_path=%2F%09%2Fexample.com",
+    { headers: { host: "192.168.1.50:3009" } },
+  );
   const txCookie2 = (loginStart2.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
   const hubUrl2 = new URL(loginStart2.headers.get("location") ?? "");
   const approved2 = await approveServerSignIn(hubEnv.DB, {
@@ -669,6 +661,7 @@ test("direct hub sign-in enables on new links, preserves legacy opt-out, verifie
     { headers: { cookie: txCookie2 } },
   );
   assert.equal(callbackRes.status, 302);
+  assert.match(callbackRes.headers.get("location") ?? "", /^\/sso\/complete#code=/);
   const completeHash = new URL(callbackRes.headers.get("location") ?? "", "http://local").hash;
   const localCode = new URLSearchParams(completeHash.slice(1)).get("code") ?? "";
   assert.ok(localCode);

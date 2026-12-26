@@ -10,11 +10,12 @@ import Tooltip from "../../../components/Tooltip";
 import TooltipButton from "../../../components/TooltipButton";
 import { Select } from "../../../components/Select";
 import { Minus, Plus } from "../../../components/icons";
-import { FLOW_SOURCES, normalizeScheduleDays, type FlowSource } from "../../../../../lib/flows.ts";
+import { normalizeScheduleDays, type FlowSource } from "../../../../../lib/flows.ts";
 import {
   YEAR_INPUT_ERROR,
   draftYearsInvalid,
   flowDraftTotal,
+  flowSourcesFor,
   focusNeedsSeeds,
   formatNextRefresh,
   type FlowDraft,
@@ -32,6 +33,7 @@ const SOURCES: Record<FlowSource, { label: string; description: string }> = {
     description: "From the artists below, your tags, or your recent listening",
   },
   newReleases: { label: "New releases", description: "Recent albums you're missing" },
+  favorites: { label: "Favorites", description: "Songs you've favorited or play most" },
 };
 
 const MAX_SOURCE_TRACKS = 100;
@@ -99,6 +101,7 @@ function TrackCountStepper({
   );
 }
 
+import { useAuth } from "../../../contexts/AuthContext";
 export function FlowFormFields({
   draft,
   onDraftChange,
@@ -110,6 +113,7 @@ export function FlowFormFields({
   enabled: boolean;
   enabledSwitch: ReactNode;
 }) {
+  const { hasPermission, hasFeature } = useAuth();
   const setCount = (source: FlowSource, count: number) =>
     onDraftChange((prev) => ({ ...prev, counts: { ...prev.counts, [source]: count } }));
   const toggle = (
@@ -163,7 +167,7 @@ export function FlowFormFields({
           <span className="settings-group__meta">{formatTrackTotal(flowDraftTotal(draft))}</span>
         }
       >
-        {FLOW_SOURCES.map((source) => {
+        {flowSourcesFor(hasFeature).map((source) => {
           const { label, description } = SOURCES[source];
           const countId = `${idPrefix}-${source}`;
           const count = draft.counts[source];
@@ -293,15 +297,19 @@ export function FlowFormFields({
         <SettingsRow label="Flow on" help="Turning it off removes its tracks and stops refreshes">
           {enabledSwitch}
         </SettingsRow>
-        <SettingsRow
-          label="Download automatically"
-          help="Off saves new tracks to the flow without downloading them"
-        >
-          {toggle("autoDownload", "Download automatically")}
-        </SettingsRow>
-        <SettingsRow label="Scrobble plays">
-          {toggle("recordHistory", "Scrobble plays")}
-        </SettingsRow>
+        {hasPermission("addAlbum") && (
+          <SettingsRow
+            label="Download automatically"
+            help="Off saves new tracks to the flow without downloading them"
+          >
+            {toggle("autoDownload", "Download automatically")}
+          </SettingsRow>
+        )}
+        {draft.recordHistory === false && (
+          <SettingsRow label="Scrobble plays">
+            {toggle("recordHistory", "Scrobble plays")}
+          </SettingsRow>
+        )}
         <SettingsRow label="Show in Library" help="List it with your playlists">
           {toggle("showInLibrary", "Show in Library")}
         </SettingsRow>

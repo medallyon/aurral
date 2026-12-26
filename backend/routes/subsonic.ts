@@ -5,9 +5,15 @@ import * as v from "valibot";
 
 import { APP_NAME, APP_VERSION } from "../config/constants.ts";
 import { getSettingsEncryptionKey } from "../db/helpers/settings.ts";
-import { hasPermission, resolveSubsonicTokenUser, resolveUser } from "../services/auth.ts";
+import {
+  hasPermission,
+  resolveSubsonicTokenUser,
+  resolveUser,
+  resolveUserFromApiKey,
+} from "../services/auth.ts";
 import { getPlayQueue, getPlayQueueByIndex, savePlayQueue } from "../services/playQueueService.ts";
 import { streamBitRate, streamFormat, streamOffset } from "../services/subsonicTranscodeService.ts";
+import { accountRequestLimit } from "../middleware/rateLimit.ts";
 import type { AppEnv } from "../middleware/requestUser.ts";
 import { getLyricsBySongId } from "../services/lyricsService.ts";
 import { sendAudioFile } from "../services/audioFileStream.ts";
@@ -19,6 +25,7 @@ import { sendImageFile } from "./shared/sendImageFile.ts";
 import {
   findUniqueLibrarySong,
   getAlbum,
+  getAlbumInfo,
   getAlbumList,
   getArtist,
   getArtistInfo,
@@ -51,9 +58,11 @@ import {
   resolveSong,
 } from "../services/subsonicLibraryService.ts";
 import { nowPlayingSongs } from "../services/localPeople.ts";
+import { getLibraryTrackCount } from "../services/libraryQueryService.ts";
 import {
   getLibraryScanStatus,
   getScheduledLibraryScanJobId,
+  scheduleLibraryScan,
 } from "../services/libraryScanWorker.ts";
 import {
   recordPlayEvent,
@@ -69,6 +78,7 @@ const SUBSONIC_AUTH_HELP_URL = "https://docs.aurral.org/api/overview/";
 const IGNORED_ARTICLES = "The El La Los Las Le Les";
 // OpenSubsonic extensions this server implements, advertised by getOpenSubsonicExtensions.
 const SUPPORTED_EXTENSIONS = [
+  { name: "apiKeyAuthentication", versions: [1] },
   { name: "formPost", versions: [1] },
   { name: "topSongsByArtistId", versions: [1] },
   { name: "songLyrics", versions: [1] },
@@ -82,13 +92,14 @@ const isNonNegativeInteger = (value: string) =>
 type SubsonicError = { code: number; message: string; helpUrl?: string };
 type SubsonicParams = Record<string, unknown>;
 type SubsonicFailure = [code: number, message: string, helpUrl?: string];
-type SubsonicValidation = {
-  format: SubsonicFormat;
-  error?: SubsonicFailure;
-  password?: string;
-  token?: string;
-  salt?: string;
-};
+type SubsonicAuth =
+  | { kind: "apiKey"; apiKey: string }
+  | { kind: "password"; username: string; password: string }
+  | { kind: "token"; username: string; token: string; salt: string };
+type SubsonicValidation = { format: SubsonicFormat } & (
+  | { error: SubsonicFailure }
+  | { auth: SubsonicAuth }
+);
 
 const getParameter = (params: SubsonicParams, name: string) => {
   const value = params[name];
@@ -256,24 +267,26 @@ function validateProtocolVersion(rawVersion: string): SubsonicFailure | null {
 
 function validateAuthParams(
   params: SubsonicParams,
-): { error: SubsonicFailure } | { password: string; token: string; salt: string } {
-  const apiKey = getParameter(params, "apiKey");
-  if (!apiKey && !getParameter(params, "u")) {
+): { error: SubsonicFailure } | { auth: SubsonicAuth } {
+  if (Object.hasOwn(params, "apiKey")) {
+    if (["u", "p", "t", "s"].some((key) => Object.hasOwn(params, key))) {
+      return { error: [43, "Multiple conflicting authentication mechanisms provided"] };
+    }
+    return { auth: { kind: "apiKey", apiKey: getParameter(params, "apiKey") } };
+  }
+  const username = getParameter(params, "u");
+  if (!username) {
     return { error: [10, "Required parameter is missing: u"] };
   }
   const password = getParameter(params, "p");
   const token = getParameter(params, "t");
   const salt = getParameter(params, "s");
-  const providedMechanisms =
-    Number(Boolean(password)) + Number(Boolean(token || salt)) + Number(Boolean(apiKey));
-  if (providedMechanisms > 1 || (apiKey && getParameter(params, "u"))) {
+  if (password && (token || salt)) {
     return { error: [43, "Multiple conflicting authentication mechanisms provided"] };
   }
-  if (apiKey) return { error: [42, "API key authentication is not supported"] };
-  if (!password && !(token && salt)) {
-    return { error: [10, "Required parameter is missing: p or t/s"] };
-  }
-  return { password, token, salt };
+  if (password) return { auth: { kind: "password", username, password } };
+  if (token && salt) return { auth: { kind: "token", username, token, salt } };
+  return { error: [10, "Required parameter is missing: p or t/s"] };
 }
 
 function validateRequest(
@@ -331,33 +344,51 @@ const groupArtists = <T extends { name: string }>(artists: T[]) => {
     }));
 };
 
-function resolveAuthenticatedUser(
-  params: SubsonicParams,
-  password: string | undefined,
-  token: string | undefined,
-  salt: string | undefined,
-) {
-  const username = getParameter(params, "u");
-  if (!password) return resolveSubsonicTokenUser(username, token ?? "", salt ?? "");
-  const decodedPassword = decodePassword(password);
-  return decodedPassword == null ? null : resolveUser(username, decodedPassword);
+function resolveAuthenticatedUser(auth: SubsonicAuth) {
+  switch (auth.kind) {
+    case "apiKey":
+      return resolveUserFromApiKey(auth.apiKey);
+    case "token":
+      return resolveSubsonicTokenUser(auth.username, auth.token, auth.salt);
+    case "password": {
+      const password = decodePassword(auth.password);
+      return password == null ? null : resolveUser(auth.username, password);
+    }
+  }
 }
 
-function authenticate(params: SubsonicParams, method: string) {
+function authenticate(
+  params: SubsonicParams,
+  method: string,
+): { format: SubsonicFormat } & (
+  | { error: SubsonicFailure }
+  | { user: NonNullable<ReturnType<typeof resolveAuthenticatedUser>> }
+) {
   const validation = validateRequest(params, requestedFormat(params));
-  if (validation.error) return { format: validation.format, error: validation.error };
+  if ("error" in validation) return validation;
 
-  const { format, password, token, salt } = validation;
-  const user = resolveAuthenticatedUser(params, password, token, salt);
+  const { format, auth } = validation;
+  if (method === "tokeninfo" && auth.kind !== "apiKey") {
+    const error: SubsonicFailure = [
+      42,
+      "tokenInfo requires API key authentication",
+      SUBSONIC_AUTH_HELP_URL,
+    ];
+    return { format, error };
+  }
+  const user = resolveAuthenticatedUser(auth);
   if (user) return { format, user };
   logger.debug("subsonic", "Authentication failed", {
-    username: getParameter(params, "u"),
+    ...(auth.kind !== "apiKey" && { username: auth.username }),
     method,
-    authentication: password ? "password" : "token",
+    authentication: auth.kind,
   });
-  const error: SubsonicFailure = password
-    ? [40, "Wrong username or password"]
-    : [41, "Token authentication failed", SUBSONIC_AUTH_HELP_URL];
+  const failures: Record<SubsonicAuth["kind"], SubsonicFailure> = {
+    apiKey: [44, "Invalid API key", SUBSONIC_AUTH_HELP_URL],
+    password: [40, "Wrong username or password"],
+    token: [41, "Token authentication failed", SUBSONIC_AUTH_HELP_URL],
+  };
+  const error = failures[auth.kind];
   return { format, error };
 }
 
@@ -366,6 +397,15 @@ const artistImageSignature = (id: string, key = getSettingsEncryptionKey()) =>
 
 const hasArtistImageSignature = (id: string, signature: string) => {
   const expected = Buffer.from(artistImageSignature(id));
+  const given = Buffer.from(signature);
+  return given.length === expected.length && timingSafeEqual(given, expected);
+};
+
+const albumImageSignature = (id: string, size: string, key = getSettingsEncryptionKey()) =>
+  createHmac("sha256", key).update(`album-image:${id}:${size}`).digest("base64url");
+
+const hasAlbumImageSignature = (id: string, size: string, signature: string) => {
+  const expected = Buffer.from(albumImageSignature(id, size));
   const given = Buffer.from(signature);
   return given.length === expected.length && timingSafeEqual(given, expected);
 };
@@ -392,6 +432,7 @@ type SubsonicDispatchContext = {
   ok: (data?: Record<string, unknown>) => Response;
   fail: (...failure: SubsonicFailure) => Response;
   artistImageUrl: (id: string) => string;
+  albumImageUrl: (id: string, size?: number) => string;
   withImage: <T extends { id: string }>(artist: T) => T & { artistImageUrl: string };
 };
 
@@ -420,6 +461,39 @@ async function handlePublicArtistImage(c: Context<AppEnv>, params: SubsonicParam
     dotfiles: "deny",
   });
   return sent || notFound(c, "Cover art not found");
+}
+
+async function handlePublicAlbumImage(c: Context<AppEnv>, params: SubsonicParams) {
+  const id = getParameter(params, "id");
+  const rawSize = getParameter(params, "size");
+  const validTarget = id.startsWith("album:") || id.startsWith("art-album:");
+  if (!validTarget || !hasAlbumImageSignature(id, rawSize, getParameter(params, "sig"))) {
+    return notFound(c, "Cover art not found");
+  }
+  const size = Number(rawSize);
+  if (id.startsWith("art-album:")) {
+    const customArtwork = resolveCustomArtwork(id, null);
+    if (!customArtwork) return notFound(c, "Cover art not found");
+    c.header("Cache-Control", "public, max-age=31536000, immutable");
+    const sent = await sendImageFile(c, customArtwork.filePath, size, {
+      contentType: customArtwork.contentType,
+      dotfiles: "deny",
+    });
+    return sent || notFound(c, "Cover art not found");
+  }
+  const artwork = await resolveLibraryArtwork(id, size);
+  if (artwork) {
+    c.header("Cache-Control", "public, max-age=86400");
+    const sent = await sendViaNode(c, sendFile, artwork.filePath, {
+      contentType: artwork.contentType,
+      dotfiles: "deny",
+    });
+    return sent || notFound(c, "Cover art not found");
+  }
+  const artworkUrl = await resolveArtworkUrl(id);
+  if (!artworkUrl) return notFound(c, "Cover art not found");
+  c.header("Cache-Control", "public, max-age=31536000, immutable");
+  return c.redirect(artworkUrl, 302);
 }
 
 async function handleStream({ c, params, user, fail }: SubsonicDispatchContext) {
@@ -489,6 +563,7 @@ function handleScrobble({ params, user, ok, fail }: SubsonicDispatchContext) {
         ...track,
         playedAt: times[index] || undefined,
         source: "subsonic",
+        playlistKey: "playlistKey" in resolved ? resolved.playlistKey : undefined,
       });
       if (event) showScrobbleAsNowPlaying(user.id, event, entry);
     } else {
@@ -668,6 +743,51 @@ async function handleGetCoverArt({ c, params, user }: SubsonicDispatchContext) {
   return c.redirect(artworkUrl, 302);
 }
 
+async function handleGetAlbumInfo({
+  params,
+  format,
+  ok,
+  fail,
+  albumImageUrl,
+}: SubsonicDispatchContext) {
+  const info = await getAlbumInfo(getParameter(params, "id"));
+  if (!info) return fail(70, "Requested data was not found");
+  const { coverArt, notes, musicBrainzId, lastFmUrl } = info;
+  const fields = {
+    ...(notes && { notes }),
+    ...(musicBrainzId && { musicBrainzId }),
+    ...(lastFmUrl && { lastFmUrl }),
+    smallImageUrl: albumImageUrl(coverArt, 300),
+    mediumImageUrl: albumImageUrl(coverArt, 600),
+    largeImageUrl: albumImageUrl(coverArt),
+  };
+  return ok({
+    albumInfo: format === "xml" ? asXmlElements(fields) : fields,
+  });
+}
+
+function buildScanStatus(jobId = getScheduledLibraryScanJobId()) {
+  const status = jobId == null ? null : getLibraryScanStatus(jobId);
+  const scanning = status?.status === "queued" || status?.status === "running";
+  const count =
+    scanning && status.progress?.stage === "files"
+      ? status.progress.done
+      : getLibraryTrackCount({ availableOnly: true });
+  return { scanning, count };
+}
+
+const handleGetSimilarSongs: SubsonicHandler = async ({ params, user, method, ok, fail }) => {
+  const id = getParameter(params, "id");
+  if (!id) return fail(10, "Required parameter is missing: id");
+  const isV2 = method === "getsimilarsongs2";
+  const song = await getSimilarSongs(
+    id,
+    { count: getParameter(params, "count"), artistOnly: isV2 },
+    user,
+  );
+  return ok({ [isV2 ? "similarSongs2" : "similarSongs"]: { song } });
+};
+
 const SUBSONIC_HANDLERS: Partial<Record<string, SubsonicHandler>> = {
   ping: ({ ok }) => ok(),
   stream: handleStream,
@@ -675,15 +795,10 @@ const SUBSONIC_HANDLERS: Partial<Record<string, SubsonicHandler>> = {
   scrobble: handleScrobble,
   getlicense: ({ ok }) => ok({ license: { valid: true } }),
   getmusicfolders: ({ ok }) => ok({ musicFolders: { musicFolder: [{ id: 1, name: APP_NAME }] } }),
-  getscanstatus: ({ ok }) => {
-    const jobId = getScheduledLibraryScanJobId();
-    const status = jobId == null ? null : getLibraryScanStatus(jobId);
-    return ok({
-      scanStatus: {
-        scanning: status?.status === "queued" || status?.status === "running",
-        ...(status?.progress?.stage === "files" && { count: status.progress.done }),
-      },
-    });
+  getscanstatus: ({ ok }) => ok({ scanStatus: buildScanStatus() }),
+  startscan: ({ params, ok }) => {
+    const fullScan = getParameter(params, "fullScan").toLowerCase() === "true";
+    return ok({ scanStatus: buildScanStatus(scheduleLibraryScan({ force: fullScan })) });
   },
   getnowplaying: ({ user, ok }) => ok({ nowPlaying: { entry: nowPlayingSongs(user) } }),
   getbookmarks: ({ ok }) => ok({ bookmarks: { bookmark: [] } }),
@@ -753,14 +868,8 @@ const SUBSONIC_HANDLERS: Partial<Record<string, SubsonicHandler>> = {
   },
   getartistinfo: handleGetArtistInfo,
   getartistinfo2: handleGetArtistInfo,
-  getalbuminfo: ({ params, ok, fail }) =>
-    getAlbum(getParameter(params, "id"))
-      ? ok({ albumInfo: {} })
-      : fail(70, "Requested data was not found"),
-  getalbuminfo2: ({ params, ok, fail }) =>
-    getAlbum(getParameter(params, "id"))
-      ? ok({ albumInfo: {} })
-      : fail(70, "Requested data was not found"),
+  getalbuminfo: handleGetAlbumInfo,
+  getalbuminfo2: handleGetAlbumInfo,
   getlyricsbysongid: async ({ params, user, ok, fail }) => {
     const id = getParameter(params, "id");
     if (!id) return fail(10, "Required parameter is missing: id");
@@ -782,26 +891,8 @@ const SUBSONIC_HANDLERS: Partial<Record<string, SubsonicHandler>> = {
   },
   getinternetradiostations: ({ ok }) => ok({ internetRadioStations: { internetRadioStation: [] } }),
   getpodcasts: ({ ok }) => ok({ podcasts: { channel: [] } }),
-  getsimilarsongs: async ({ params, user, ok, fail }) => {
-    const id = getParameter(params, "id");
-    if (!id) return fail(10, "Required parameter is missing: id");
-    const song = await getSimilarSongs(
-      id,
-      { count: getParameter(params, "count"), artistOnly: false },
-      user,
-    );
-    return ok({ similarSongs: { song } });
-  },
-  getsimilarsongs2: async ({ params, user, ok, fail }) => {
-    const id = getParameter(params, "id");
-    if (!id) return fail(10, "Required parameter is missing: id");
-    const song = await getSimilarSongs(
-      id,
-      { count: getParameter(params, "count"), artistOnly: true },
-      user,
-    );
-    return ok({ similarSongs2: { song } });
-  },
+  getsimilarsongs: handleGetSimilarSongs,
+  getsimilarsongs2: handleGetSimilarSongs,
   getalbum: ({ params, user, ok, fail }) => {
     const album = getAlbum(getParameter(params, "id"), user);
     return album ? ok({ album }) : fail(70, "Requested data was not found");
@@ -908,16 +999,27 @@ async function handleSubsonicRequest(c: Context<AppEnv>, requestedMethod: string
     );
   }
   if (method === "artistimage") return await handlePublicArtistImage(c, params);
+  if (method === "albumimage") return await handlePublicAlbumImage(c, params);
 
-  const auth = authenticate(params, requestedMethod);
-  if (auth.error) return reply(c, failedResponse(auth.format, ...auth.error));
+  const auth = authenticate(params, method);
+  if ("error" in auth) return reply(c, failedResponse(auth.format, ...auth.error));
   const { format, user } = auth;
+  c.set("user", user);
+  const limited = await accountRequestLimit(c, async () => {});
+  if (limited) return limited;
   const ok = (data: Record<string, unknown> = {}) =>
     reply(c, renderResponse(format, "ok", null, data));
   const fail = (...failure: SubsonicFailure) => reply(c, failedResponse(format, ...failure));
+  if (method === "tokeninfo") return ok({ tokenInfo: { username: user.username } });
   let imageKey: ReturnType<typeof getSettingsEncryptionKey> | undefined;
+  const baseUrl = `${c.var.protocol}://${c.req.header("host")}`;
   const artistImageUrl = (id: string) =>
-    `${c.var.protocol}://${c.req.header("host")}/rest/artistImage?id=${encodeURIComponent(id)}&sig=${artistImageSignature(id, (imageKey ??= getSettingsEncryptionKey()))}`;
+    `${baseUrl}/rest/artistImage?id=${encodeURIComponent(id)}&sig=${artistImageSignature(id, (imageKey ??= getSettingsEncryptionKey()))}`;
+  const albumImageUrl = (id: string, size?: number) => {
+    const sizeText = size ? String(size) : "";
+    const sig = albumImageSignature(id, sizeText, (imageKey ??= getSettingsEncryptionKey()));
+    return `${baseUrl}/rest/albumImage?id=${encodeURIComponent(id)}${sizeText ? `&size=${sizeText}` : ""}&sig=${sig}`;
+  };
   const withImage = <T extends { id: string }>(artist: T) => ({
     ...artist,
     artistImageUrl: artistImageUrl(artist.id),
@@ -925,7 +1027,18 @@ async function handleSubsonicRequest(c: Context<AppEnv>, requestedMethod: string
 
   const handler = SUBSONIC_HANDLERS[method];
   if (!handler) return fail(0, `Unsupported request: ${method}`);
-  return await handler({ c, params, format, user, method, ok, fail, artistImageUrl, withImage });
+  return await handler({
+    c,
+    params,
+    format,
+    user,
+    method,
+    ok,
+    fail,
+    artistImageUrl,
+    albumImageUrl,
+    withImage,
+  });
 }
 
 export default new Hono<AppEnv>()

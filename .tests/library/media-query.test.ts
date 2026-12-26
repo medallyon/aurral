@@ -637,7 +637,10 @@ test("a Library copy is looked up by recording and by title without scanning the
     return prepare(sql);
   });
   findLibraryCopies({ artistName: "Artist", trackName: "Song", trackMbid: "recording" });
+  const firstLookup = prepared.length;
+  findLibraryCopies({ artistName: "Artist", trackName: "Next", trackMbid: "other" });
   spy.mockRestore();
+  assert.equal(prepared.length, firstLookup, "reuse the recording and title statements");
 
   const plans = prepared.flatMap((sql) =>
     db
@@ -1174,7 +1177,7 @@ test("library responses do not expose filesystem paths", () => {
     ],
   });
 
-  assert.deepEqual(response.artists[0]?.metadata, { tags: { genre: "rock" } });
+  assert.deepEqual(response.artists[0]?.metadata, { tags: { genre: ["Rock"] } });
   assert.deepEqual(response.albums[0]?.metadata, {});
   assert.deepEqual(response.tracks[0]?.metadata, { nested: {} });
   assert.deepEqual(response.tracks[0]?.files, [

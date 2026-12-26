@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { http } from "../../lib/http.ts";
 
+import { getReleaseFeed } from "../../backend/services/discovery/releaseFeed.ts";
 import { getRecentMissingReleases } from "../../backend/services/discovery/recentReleases.ts";
 import { refreshReleaseMetadata } from "../../backend/services/releaseMetadataSync.ts";
 import { upsertReleaseCalendarEntry } from "../../backend/services/releaseCalendarStore.ts";
@@ -214,7 +215,7 @@ test("collaboration releases retain an independent calendar row for each artist"
   }
 });
 
-test("an owned album in the release feed stays out of the calendar and its library metadata is left alone", async () => {
+test("owned albums are playable in New releases, excluded from missing releases and keep their metadata", async () => {
   const artistMbid = randomUUID();
   const releaseMbid = randomUUID();
   const libraryArtist = upsertLibraryArtist({
@@ -273,13 +274,17 @@ test("an owned album in the release feed stays out of the calendar and its libra
       .get(libraryAlbum.id);
     assert.ok(stored != null);
     assert.equal(stored.release_date, null);
-    assert.ok(stored != null);
     assert.ok(stored.metadata_json != null);
     assert.deepEqual(JSON.parse(stored.metadata_json), ownedMetadata);
     const visible = await getRecentMissingReleases(100, {
       now: Date.parse("2030-03-01T12:00:00Z"),
     });
     assert.ok(!visible.some((album) => album.releaseGroupMbid === releaseMbid));
+    const feed = await getReleaseFeed({ userId: null, when: "released", limit: 24 });
+    const owned = feed.releases.find((album) => album.releaseGroupMbid === releaseMbid);
+    assert.ok(owned && "libraryAlbumId" in owned);
+    assert.equal(owned.libraryAlbumId, libraryAlbum.id);
+    assert.equal(owned.availableTrackCount, 1);
   } finally {
     db.prepare("DELETE FROM library_media_files WHERE path = ?").run(mediaPath);
     db.prepare(

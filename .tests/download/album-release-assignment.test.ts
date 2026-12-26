@@ -19,6 +19,14 @@ vi.mock("../../backend/services/providers/metadataProvider.ts", async (importOri
   lookupIds: vi.fn(),
 }));
 
+function parseFrom(parsed: ReadonlyMap<string | undefined, IAudioMetadata>) {
+  return async (filePath: string) => {
+    const tags = parsed.get(filePath);
+    assert.ok(tags);
+    return tags;
+  };
+}
+
 const audioFixture = async (filePath: string) => {
   await writeFile(filePath, "");
   await truncate(filePath, 40000000);
@@ -78,11 +86,7 @@ test("an unverified album must contain the pinned complete edition before import
         source: "usenet",
         manifest,
         verified,
-        parseAudio: async (filePath) => {
-          const tags = parsed.get(filePath);
-          assert.ok(tags);
-          return tags;
-        },
+        parseAudio: parseFrom(parsed),
       });
     const bonus = await assign(paths);
     assert.deepEqual(
@@ -191,11 +195,7 @@ test("album assignment fills only verified sibling jobs and never reuses a file"
         source: "deemix",
         manifest,
         verified,
-        parseAudio: async (filePath) => {
-          const tags = parsed.get(filePath);
-          assert.ok(tags);
-          return tags;
-        },
+        parseAudio: parseFrom(parsed),
       });
     const result = await assign(true);
     assert.deepEqual(
@@ -250,11 +250,7 @@ test("an unverified album accepts a featured track whose first artist tag is the
       filePaths: paths,
       source: "tidarr",
       manifest,
-      parseAudio: async (filePath) => {
-        const tags = parsed.get(filePath);
-        assert.ok(tags);
-        return tags;
-      },
+      parseAudio: parseFrom(parsed),
     });
     assert.deepEqual(
       result.accepted.map(({ jobId, filePath }) => [jobId, filePath]),
@@ -382,11 +378,7 @@ test("album assignment places files on the pinned edition, not the requested num
         filePaths,
         source: "usenet",
         manifest,
-        parseAudio: async (filePath) => {
-          const tags = parsed.get(filePath);
-          assert.ok(tags);
-          return tags;
-        },
+        parseAudio: parseFrom(parsed),
       });
     const result = await assign(paths);
     assert.deepEqual(
@@ -424,11 +416,7 @@ test("album assignment places files on the pinned edition, not the requested num
           recordingMbid: "theme",
         })),
       ),
-      parseAudio: async (filePath) => {
-        const tags = parsed.get(filePath);
-        assert.ok(tags);
-        return tags;
-      },
+      parseAudio: parseFrom(parsed),
     });
     assert.deepEqual(repeated.accepted.map(({ jobId, filePath }) => [jobId, filePath]).sort(), [
       ["theme-2", themes[0]],
@@ -490,11 +478,7 @@ test("album assignment pairs each track of a two-disc download with its own disc
           filePaths: filePaths.toReversed(),
           source: "usenet",
           manifest,
-          parseAudio: async (filePath) => {
-            const tags = parsed.get(filePath);
-            assert.ok(tags);
-            return tags;
-          },
+          parseAudio: parseFrom(parsed),
         })
       ).accepted
         .map(({ jobId, filePath, discNumber, trackNumber }) => [
@@ -567,11 +551,7 @@ test("album assignment pairs each track of a two-disc download with its own disc
       filePaths: named,
       source: "soulseek",
       manifest: lp4,
-      parseAudio: async (filePath) => {
-        const tags = parsed.get(filePath);
-        assert.ok(tags);
-        return tags;
-      },
+      parseAudio: parseFrom(parsed),
     });
     assert.deepEqual(
       placed.accepted.map(({ jobId, filePath, discNumber }) => [jobId, filePath, discNumber]),
@@ -634,11 +614,7 @@ test("album assignment accepts a file tagged with a recording ID MusicBrainz mer
       filePaths: paths,
       source: "soulseek",
       manifest,
-      parseAudio: async (filePath) => {
-        const tags = parsed.get(filePath);
-        assert.ok(tags);
-        return tags;
-      },
+      parseAudio: parseFrom(parsed),
     });
     assert.deepEqual(
       result.accepted.map(({ jobId }) => jobId),
@@ -690,11 +666,7 @@ test("album assignment accepts files whose ISRC names the requested recordings",
         filePaths: paths,
         source: "soulseek",
         manifest,
-        parseAudio: async (filePath) => {
-          const tags = parsed.get(filePath);
-          assert.ok(tags);
-          return tags;
-        },
+        parseAudio: parseFrom(parsed),
       });
     vi.mocked(lookupIds).mockResolvedValue(
       new Map([
@@ -753,11 +725,7 @@ test("a partial-album download accepts matched wanted tracks when an unrequested
       filePaths: paths,
       source: "qbittorrent",
       manifest,
-      parseAudio: async (filePath) => {
-        const tags = parsed.get(filePath);
-        assert.ok(tags);
-        return tags;
-      },
+      parseAudio: parseFrom(parsed),
     });
     assert.deepEqual(
       result.accepted.map(({ jobId, filePath }) => [jobId, filePath]),
@@ -765,5 +733,97 @@ test("a partial-album download accepts matched wanted tracks when an unrequested
     );
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+async function assignTenTrackSubset(
+  fileCount: number,
+  {
+    extraFiles = [],
+    manualSelection = false,
+  }: { extraFiles?: IAudioMetadata[]; manualSelection?: boolean } = {},
+) {
+  const titles = Array.from({ length: 10 }, (_, index) => `Welle ${index + 1}`);
+  const root = await mkdtemp(join(tmpdir(), "aurral-album-subset-"));
+  const paths = [
+    ...titles.slice(0, fileCount).map((title, index) => join(root, `0${index} ${title}.flac`)),
+    ...extraFiles.map((_, index) => join(root, `extra ${index}.flac`)),
+  ];
+  for (const filePath of paths) await audioFixture(filePath);
+  const manifest = pinned("lighthouse-release", [
+    ...titles.map((title, index) => ({
+      title,
+      trackNumber: index + 1,
+      durationMs: 200000 + index * 1000,
+    })),
+  ]);
+  const jobs = titles.map((title, index) => ({
+    id: `wanted-${index + 1}`,
+    artistName: "The Band",
+    albumName: "Album",
+    trackName: title,
+    durationMs: 200000 + index * 1000,
+    trackNumber: index + 1,
+    discNumber: 1,
+    albumTrackTitles: titles,
+  }));
+  const tags = [
+    ...titles.slice(0, fileCount).map((title, index) => fileTags(title, index + 1, 200 + index)),
+    ...extraFiles,
+  ];
+  const parsed = new Map(paths.map((filePath, index) => [filePath, tags[index]!]));
+  try {
+    return await assignDownloadedAlbumFiles({
+      jobs,
+      filePaths: paths,
+      source: "usenet",
+      manifest,
+      manualSelection,
+      parseAudio: parseFrom(parsed),
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+const wantedJobIds = (count: number) =>
+  Array.from({ length: count }, (_, index) => `wanted-${index + 1}`);
+
+test("a manually picked album download that lacks requested tracks imports the tracks it has", async () => {
+  const cases = [
+    { name: "9 of 10 tracks", fileCount: 9, extraFiles: [] },
+    { name: "2 of 10 tracks", fileCount: 2, extraFiles: [] },
+    {
+      name: "9 of 10 tracks and a song of another album",
+      fileCount: 9,
+      extraFiles: [fileTags("Leuchtfeuer", 10, 245)],
+    },
+  ];
+  for (const { name, fileCount, extraFiles } of cases) {
+    const result = await assignTenTrackSubset(fileCount, { extraFiles, manualSelection: true });
+    assert.deepEqual(
+      result.accepted.map(({ jobId }) => jobId),
+      wantedJobIds(fileCount),
+      name,
+    );
+    assert.deepEqual(result.rejected, [], name);
+  }
+});
+
+test("an album download that lacks a requested track is rejected as missing-tracks when it was not picked manually, or pairs a single track", async () => {
+  const cases = [
+    { name: "automatic, 9 of 10 tracks", fileCount: 9, manualSelection: false },
+    { name: "automatic, 2 of 10 tracks", fileCount: 2, manualSelection: false },
+    { name: "manual, 1 of 10 tracks", fileCount: 1, manualSelection: true },
+  ];
+  for (const { name, fileCount, manualSelection } of cases) {
+    const result = await assignTenTrackSubset(fileCount, { manualSelection });
+    assert.deepEqual(result.accepted, [], name);
+    assert.deepEqual(
+      new Set(result.rejected.map(({ reason }) => reason)),
+      new Set(["missing-tracks"]),
+      name,
+    );
+    assert.equal(result.rejected.length, 10, name);
   }
 });

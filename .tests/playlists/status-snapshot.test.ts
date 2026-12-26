@@ -1,3 +1,4 @@
+import { DEFAULT_PERMISSIONS } from "../../lib/permissions.ts";
 import { test, beforeEach, afterAll, vi } from "vite-plus/test";
 import assert from "node:assert/strict";
 
@@ -124,6 +125,24 @@ test("status snapshot trackCount includes failed download jobs", async () => {
   assert.equal(getStaticPlaylistTrackCount(shared, status.staticPlaylistStats[playlist.id]), 1);
 });
 
+test("reading more playlists keeps the status of playlists already seen by another user", async () => {
+  const { downloadTracker } =
+    await import("../../backend/services/downloadJobs/downloadTracker.ts");
+  const track = { artistName: "Radiohead", trackName: "Karma Police" };
+  const canonicalJobId = requireFixture(downloadTracker.addJob(track, "library"));
+  const mine = flowPlaylistConfig.createStaticPlaylist({
+    name: "Mine",
+    ownerUserId: 1,
+    tracks: [{ ...track, canonicalJobId }],
+  });
+  for (let index = 0; index < 128; index++) {
+    flowPlaylistConfig.createStaticPlaylist({ name: `Mix ${index}`, ownerUserId: 2 });
+  }
+  const user = { id: 1, role: "user", username: "test", permissions: DEFAULT_PERMISSIONS };
+  assert.equal(getPlaylistStatusSnapshot({ user }).staticPlaylistStats[mine.id]?.pending, 1);
+  assert.equal(getPlaylistStatusSnapshot().staticPlaylistStats[mine.id]?.pending, 1);
+});
+
 test("a flow run in the worker process reports the operation queue as processing", async () => {
   const { downloadWorker } = await import("../../backend/services/downloadJobs/downloadWorker.ts");
   const getStatus = vi.spyOn(downloadWorker, "getStatus").mockReturnValue({
@@ -156,7 +175,7 @@ test("review count includes Library jobs and respects playlist ownership", async
   });
   assert.ok(held.every((value) => value != null));
   downloadTracker.addJob({ artistName: "Artist", trackName: "Pending" }, "library");
-  const user = { id: 1, role: "user", username: "test", permissions: {} };
+  const user = { id: 1, role: "user", username: "test", permissions: DEFAULT_PERMISSIONS };
   assert.equal(getPlaylistStatusSnapshot({ user }).reviewCount, 2);
   assert.equal(
     getPlaylistStatusSnapshot({ user: { id: 1, role: "admin", username: "test", permissions: {} } })
@@ -164,11 +183,33 @@ test("review count includes Library jobs and respects playlist ownership", async
     2,
   );
   assert.equal(hasReviewActivity(getPlaylistStatusSnapshot({ user })), true);
+  assert.equal(
+    hasReviewActivity(
+      getPlaylistStatusSnapshot({
+        user: { ...user, permissions: { ...user.permissions, addAlbum: false } },
+      }),
+    ),
+    false,
+  );
   downloadTracker.setFailed(requireFixture(held[1]), "Dismissed");
   const libraryOnly = getPlaylistStatusSnapshot({ user });
   assert.equal(libraryOnly.stats.blocked + libraryOnly.staticStats.blocked, 0);
   assert.equal(libraryOnly.reviewCount, 1);
-  assert.equal(hasReviewActivity(libraryOnly), true);
+  assert.equal(hasReviewActivity(libraryOnly), false);
+  const { recordTrackJobQueued } = await import("../../backend/services/aurralHistoryService.ts");
+  recordTrackJobQueued(
+    { id: requireFixture(held[0]), trackName: "Held 0", playlistId: "library" },
+    user,
+  );
+  assert.equal(hasReviewActivity(getPlaylistStatusSnapshot({ user })), true);
+  assert.equal(
+    hasReviewActivity(
+      getPlaylistStatusSnapshot({
+        user: { ...user, permissions: { ...user.permissions, addAlbum: false } },
+      }),
+    ),
+    false,
+  );
   downloadTracker.setFailed(requireFixture(held[0]), "Dismissed");
   assert.equal(getPlaylistStatusSnapshot({ user }).reviewCount, 0);
   assert.equal(hasReviewActivity(getPlaylistStatusSnapshot({ user })), false);
@@ -186,8 +227,8 @@ test("worker status and hint reflect in-flight pipeline downloads, queued jobs, 
   assert.ok(jobId != null);
 
   const admin = { id: 1, role: "admin", username: "admin", permissions: {} };
-  const owner = { id: 2, role: "user", username: "owner", permissions: {} };
-  const other = { id: 3, role: "user", username: "other", permissions: {} };
+  const owner = { id: 2, role: "user", username: "owner", permissions: DEFAULT_PERMISSIONS };
+  const other = { id: 3, role: "user", username: "other", permissions: DEFAULT_PERMISSIONS };
 
   assert.equal(getPlaylistStatusSnapshot({ user: admin }).hint.phase, "queued");
   assert.equal(getPlaylistStatusSnapshot({ user: owner }).hint.phase, "queued");
@@ -214,4 +255,43 @@ test("worker status and hint reflect in-flight pipeline downloads, queued jobs, 
   downloadTracker.setDownloading(upgradeId);
   assert.equal(getPlaylistStatusSnapshot({ user: other }).worker.currentJob, null);
   assert.equal(getPlaylistStatusSnapshot({ user: owner }).worker.currentJob?.id, upgradeId);
+});
+
+test("opening the picker again reuses membership across more than 128 playlists", async () => {
+  const { downloadTracker } =
+    await import("../../backend/services/downloadJobs/downloadTracker.ts");
+  const song = { artistName: "Artist", trackName: "Song" };
+  const jobId = requireFixture(downloadTracker.addJob(song, "library"));
+  const playlists = Array.from({ length: 129 }, (_, index) =>
+    flowPlaylistConfig.createStaticPlaylist({
+      name: `Mix ${index}`,
+      tracks: [{ ...song, canonicalJobId: jobId }],
+    }),
+  );
+  assert.equal(getPlaylistsContainingTrack(null, song).length, playlists.length);
+  const reads = vi.spyOn(downloadTracker, "getJobs");
+  assert.deepEqual(getPlaylistsContainingTrack(null, { ...song, trackName: "Other" }), []);
+  assert.equal(reads.mock.calls.length, 0);
+});
+
+test("the picker notices when a direct Library file becomes unavailable", async () => {
+  const { upsertLibraryTrack, upsertLibraryMediaFile } =
+    await import("../../backend/services/libraryMediaStore.ts");
+  const song = { artistName: "Artist", trackName: "Direct" };
+  const track = upsertLibraryTrack({
+    identityKey: "picker-song",
+    artistName: song.artistName,
+    title: song.trackName,
+  });
+  const file = { trackId: track.id, source: "aurral", path: "/music/direct.flac" };
+  upsertLibraryMediaFile({ ...file, available: true });
+  const playlist = flowPlaylistConfig.createStaticPlaylist({
+    name: "Local",
+    tracks: [{ ...song, libraryTrackId: track.id }],
+  });
+  assert.deepEqual(getPlaylistsContainingTrack(null, song), [
+    { id: playlist.id, jobId: requireFixture(playlist.tracks[0]).membershipId },
+  ]);
+  upsertLibraryMediaFile({ ...file, available: false });
+  assert.deepEqual(getPlaylistsContainingTrack(null, song), [{ id: playlist.id, jobId: null }]);
 });

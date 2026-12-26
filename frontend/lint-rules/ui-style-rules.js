@@ -1,3 +1,4 @@
+import { resolveConstantInitializer } from "./resolve-constant-initializer.js";
 import {
   getClosestToken,
   getSuggestedToken,
@@ -19,23 +20,6 @@ function readPropertyName(node) {
 
 function getTokenNames(context) {
   return new Set(context.options[0]?.tokenNames ?? []);
-}
-
-function resolveConstantInitializer(identifier, scope) {
-  if (identifier.type !== "Identifier") return null;
-
-  for (let current = scope; current; current = current.upper) {
-    const variable = current.set.get(identifier.name);
-    if (!variable) continue;
-
-    const definition = variable.defs.find(
-      (entry) => entry.type === "Variable" && entry.node.type === "VariableDeclarator",
-    );
-    if (definition?.parent?.kind !== "const") return null;
-    return definition.node.init;
-  }
-
-  return null;
 }
 
 function collectStyleObjects(expression, scope, seen = new Set()) {
@@ -261,6 +245,24 @@ export const noUndefinedStyleToken = createStyleRule({
             suggestion,
           },
         });
+      }
+    }
+  },
+});
+
+export const noBackdropBlurStyle = createStyleRule({
+  messages: {
+    description: "Reject backdrop-filter blur in JSX inline styles.",
+    messages: {
+      backdropBlur:
+        "Floating surfaces in Aurral are solid with no backdrop blur; remove backdrop-filter blur.",
+    },
+  },
+  analyze({ context, property, cssProperty, scope }) {
+    if (cssProperty !== "backdrop-filter" && cssProperty !== "-webkit-backdrop-filter") return;
+    for (const entry of collectStaticStrings(property.value, scope)) {
+      if (/\bblur\s*\(/i.test(entry.value)) {
+        context.report({ node: entry.node, messageId: "backdropBlur" });
       }
     }
   },

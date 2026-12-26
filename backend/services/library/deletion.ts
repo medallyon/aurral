@@ -27,6 +27,7 @@ import {
 import { getLibraryArtistProjection, getLibraryTrack } from "../libraryQueryService.ts";
 import { albumTagCredits } from "../libraryTrackLookup.ts";
 import { logger } from "../logger.ts";
+import { emitPluginEvent } from "../plugins/pluginEvents.ts";
 import { addMonitoringExclusion, clearArtistMonitoringExclusions } from "../monitoringStore.ts";
 import { removePlaylistTracksWithoutDownloads } from "../playlists/trackRemoval.ts";
 import { getArtistByMbid as getMetadataArtistByMbid } from "../providers/metadataProvider.ts";
@@ -94,7 +95,7 @@ function shouldRemoveDownloadJob(
 
 // A done job describes one file, so a name or ID match never takes a job whose
 // file the Library still has somewhere else.
-export async function removeLibraryDownloadJobs(
+async function removeLibraryDownloadJobs(
   library: LibraryCollection,
   tracks: LibraryTrackRecord[],
   filePaths: string[],
@@ -116,7 +117,7 @@ export async function removeLibraryDownloadJobs(
   return dropDownloadJobs(removedJobIds);
 }
 
-export async function dropDownloadJobs(jobIds: string[]) {
+async function dropDownloadJobs(jobIds: string[]) {
   const jobsToRemove = downloadTracker.getWithUpgrades(jobIds);
   if (jobsToRemove.length === 0) return [];
   await cancelDownloadWorkForJobs(jobsToRemove);
@@ -159,7 +160,7 @@ async function cleanupRemovedFolders(
   }
 }
 
-export async function deleteAurralLibraryFiles(paths: string[]) {
+async function deleteAurralLibraryFiles(paths: string[]) {
   const folders = { downloadRoot: resolveDownloadRoot(), readOnlyRoots: readOnlyFolderPaths() };
   const deletablePaths = new Set(
     paths
@@ -197,7 +198,7 @@ export async function deleteAurralLibraryFiles(paths: string[]) {
   return rejected ? (asAppError(rejected.reason) ?? new Error(String(rejected.reason))) : null;
 }
 
-export async function removeAlbumContents(
+async function removeAlbumContents(
   album: LibraryAlbumRecord,
   library: LibraryCollection,
   deleteFiles: boolean,
@@ -236,13 +237,47 @@ export async function removeAlbumContents(
   return { ok: true };
 }
 
+function emitAlbumRemovedEvent(
+  album: {
+    id: string | number;
+    title: string;
+    albumArtist?: string | null;
+    mbid?: string | null;
+    releaseGroupMbid?: string | null;
+  },
+  artist: { name?: string | null } | null | undefined,
+) {
+  emitPluginEvent("album.removed", {
+    album: {
+      id: Number(album.id),
+      title: album.title,
+      artist: album.albumArtist ?? artist?.name ?? null,
+      mbid: album.mbid ?? null,
+      releaseGroupMbid: album.releaseGroupMbid ?? null,
+    },
+  });
+}
+
 export async function deleteAlbum(albumId: unknown, deleteFiles = false) {
   const resolved = resolveManagedAlbum(albumId);
   if (isLibraryFailure(resolved)) return resolved;
   const { album, artist, library, mappedAlbum } = resolved;
+  const sources = new Set(
+    library.tracks
+      .filter((track) => album.trackIds.includes(track.id))
+      .flatMap((track) => track.files.filter((file) => file.available).map((file) => file.source)),
+  );
+  if (sources.has("readonly") && !sources.has("aurral")) {
+    return {
+      error: "This album's files are in a read-only folder. Remove them from the folder yourself.",
+      statusCode: 409,
+      code: "read_only",
+    };
+  }
   const artistState = getLibraryManagementEntry("artist", Number(album.artistId));
   const result = await removeAlbumContents(album, library, deleteFiles);
   if (isLibraryFailure(result)) return result;
+  emitAlbumRemovedEvent(album, artist);
   const excluded = addMonitoringExclusion({
     kind: "album",
     mbid: album.releaseGroupMbid || album.mbid,
@@ -389,11 +424,16 @@ export async function deleteTrack(id: string): Promise<LibraryDeletion> {
     const track = library.tracks.find((entry) => String(entry.id) === String(id));
     if (!track) return { success: false, code: "not_found", error: "Track not found" };
 
+    const hasReadOnlyCopy = track.files.some(
+      (file) => file.source === "readonly" && file.available,
+    );
     const filePaths = track.files
-      .filter((file) => file.source === "aurral" && file.path)
+      .filter(
+        (file) => file.source === "aurral" && file.path && (file.available || !hasReadOnlyCopy),
+      )
       .map((file) => file.path);
     if (filePaths.length === 0) {
-      if (track.files.some((file) => file.source === "readonly" && file.available)) {
+      if (hasReadOnlyCopy) {
         return {
           success: false,
           code: "read_only",

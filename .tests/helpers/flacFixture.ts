@@ -72,6 +72,24 @@ function vorbisComment(vendor: string, comments: string[]) {
   return Buffer.concat([...field(vendor), count, ...comments.flatMap(field)]);
 }
 
+export function flacHeader(tags: string[]) {
+  const comment = vorbisComment("", tags);
+  const streamInfo = Buffer.alloc(34);
+  streamInfo.writeUInt16BE(4096, 0);
+  streamInfo.writeUInt16BE(4096, 2);
+  streamInfo.writeUInt32BE((44100 << 12) | (1 << 9) | (15 << 4), 10);
+  const header = Buffer.alloc(4);
+  header[0] = 0x84;
+  header.writeUIntBE(comment.length, 1, 3);
+  return Buffer.concat([
+    Buffer.from("fLaC"),
+    Buffer.from([0, 0, 0, 34]),
+    streamInfo,
+    header,
+    comment,
+  ]);
+}
+
 export async function writeFlacFixture(
   filePath: string,
   tags: Record<string, string | number> = {},
@@ -98,5 +116,40 @@ export async function writeFlacFixture(
   });
   await mkdir(path.dirname(filePath), { recursive: true });
   await writeFile(filePath, Buffer.concat([Buffer.from("fLaC"), ...encoded, frames]));
+  return filePath;
+}
+
+export async function writeAudioFixture(
+  filePath: string,
+  {
+    codec = "flac",
+    input = codec === "flac" ? "sine=f=440:r=44100" : "anullsrc",
+    seconds = 1,
+    tags = {},
+    overwrite = false,
+  }: {
+    codec?: "flac" | "mp3";
+    input?: string;
+    seconds?: number;
+    tags?: Record<string, string | number>;
+    overwrite?: boolean;
+  } = {},
+) {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  await execFileAsync("ffmpeg", [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    ...(overwrite ? ["-y"] : []),
+    "-f",
+    "lavfi",
+    "-i",
+    input,
+    "-t",
+    String(seconds),
+    ...(codec === "flac" ? ["-c:a", "flac"] : ["-c:a", "libmp3lame", "-b:a", "128k"]),
+    ...Object.entries(tags).flatMap(([key, value]) => ["-metadata", `${key}=${value}`]),
+    filePath,
+  ]);
   return filePath;
 }

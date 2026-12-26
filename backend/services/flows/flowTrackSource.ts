@@ -17,6 +17,8 @@ import { getBlockedTagKeys, hasBlockedTag, withoutBlockedTags } from "../discove
 import {
   artistMatchKeys,
   buildArtistMatchKeySet,
+  artistProbeKeys,
+  isSameArtist,
   matchesArtistKeys,
   type ArtistMatchFields,
 } from "../../../lib/artistMatch.ts";
@@ -32,6 +34,15 @@ import type { NormalizedTrack } from "../providers/metadataMappers.ts";
 import type { getRecentMissingReleases } from "../discovery/recentReleases.ts";
 import { shuffle } from "../../../lib/shuffle.ts";
 import { getAlbumTracksByAlbumMbid, getArtistByMbid } from "../providers/metadataProvider.ts";
+import { songKey, ON_REPEAT_MS } from "../discovery/mixes.ts";
+import {
+  favoriteSongKey,
+  interleaveFavorites,
+  loadFavoriteCandidates,
+  pickFavorites,
+  rankFavorites,
+  recentlyHeard,
+} from "./favoriteTracks.ts";
 
 type ArtistTopTrack = {
   name: string;
@@ -106,7 +117,11 @@ type TrackEntryInput = {
 
 type TrackPick = Omit<TrackEntryInput, "artistName" | "reason">;
 
-type FlowTrackEntry = NonNullable<ReturnType<FlowTrackSource["_buildTrackEntry"]>>;
+export type LibraryFileLink = { path: string; readOnly: boolean };
+
+type FlowTrackEntry = NonNullable<ReturnType<FlowTrackSource["_buildTrackEntry"]>> & {
+  libraryFile?: LibraryFileLink;
+};
 
 type FlowFilters = {
   tags: Map<string, string>;
@@ -119,6 +134,21 @@ type RecentRelease = Pick<
   Awaited<ReturnType<typeof getRecentMissingReleases>>[number],
   "artistName" | "artistMbid" | "releaseDate" | "albumName" | "releaseGroupMbid"
 >;
+
+type YearRelease = {
+  albumMbid: string | null;
+  deezerId: number | null;
+  title: string;
+  year: number;
+  listeners: number | null;
+  type: string | null;
+  secondaryTypes: string[];
+};
+
+type YearFallbackCandidate = {
+  pick: TrackPick;
+  priority: "top" | "popular" | "fallback";
+};
 
 type HarvestArtist = ArtistMatchFields & { tags?: string[] | null; reason?: string };
 
@@ -136,6 +166,9 @@ type SourceContext = {
   filters: FlowFilters;
   excludeArtistKeys: ReadonlySet<string>;
   blockedTags: ReadonlySet<string>;
+  lastRunArtistKeys: ReadonlySet<string>;
+  lastRunSongKeys: ReadonlySet<string>;
+  libraryArtistKeys: ReadonlySet<string>;
 };
 
 type AlbumTrackRow = Partial<
@@ -170,7 +203,10 @@ const DEFAULT_CONTEXT: SourceContext = {
   deepDive: false,
   filters: NO_FILTERS,
   excludeArtistKeys: new Set(),
+  libraryArtistKeys: new Set<string>(),
   blockedTags: new Set(),
+  lastRunArtistKeys: new Set(),
+  lastRunSongKeys: new Set(),
 };
 
 const tagKey = (tag: unknown) =>
@@ -191,12 +227,37 @@ const dedupeNames = (values: readonly unknown[] | null | undefined) => {
   return out;
 };
 
+// Reciprocal-rank weighting rewards agreement across lists while keeping early ranks valuable.
+const FOCUS_RANK_DAMPING = 10;
+
 const rankedWindows = <T extends {} | null>(items: readonly T[], size: number) => {
   const out: T[] = [];
   for (let start = 0; start < items.length; start += size) {
     out.push(...shuffle(items.slice(start, start + size)));
   }
   return out;
+};
+
+const lastRunLast = <T extends ArtistMatchFields>(artists: T[], keys: ReadonlySet<string>) => [
+  ...artists.filter((artist) => !matchesArtistKeys(artist, keys)),
+  ...artists.filter((artist) => matchesArtistKeys(artist, keys)),
+];
+
+export type LastRunTrack = ArtistMatchFields & { trackName?: string | null };
+
+const lastRunSongKeys = (tracks: readonly LastRunTrack[]) =>
+  new Set(
+    tracks.flatMap(({ artistName, trackName }) =>
+      artistName && trackName ? [favoriteSongKey(artistName, trackName)] : [],
+    ),
+  );
+
+const notFavoriteSong = (favorites: readonly FlowTrackEntry[]) => {
+  const songs = favorites.map((favorite) => ({ favorite, title: songKey(favorite.trackName) }));
+  return (candidate: FlowTrackEntry) => {
+    const title = songKey(candidate.trackName);
+    return !songs.some((song) => song.title === title && isSameArtist(song.favorite, candidate));
+  };
 };
 
 const artistMbidOf = (artist: ArtistMatchFields) =>
@@ -525,12 +586,6 @@ export class FlowTrackSource {
   }
 
   async _collectYearReleases(artistName: string, artistMbid: string | null) {
-    type YearRelease = {
-      albumMbid: string | null;
-      deezerId: number | null;
-      title: string;
-      year: number;
-    };
     const earliest = new Map<string, YearRelease>();
     const addRelease = (candidate: YearRelease) => {
       if (!Number.isFinite(candidate.year) || candidate.year <= 0 || !candidate.title) return;
@@ -546,6 +601,9 @@ export class FlowTrackSource {
           deezerId: null,
           title: album.title,
           year: Number(getYear(album.firstReleaseDate)),
+          listeners: album.listeners,
+          type: album.type,
+          secondaryTypes: album.secondaryTypes,
         });
       }
     }
@@ -557,6 +615,9 @@ export class FlowTrackSource {
           deezerId: album.id,
           title: album.title,
           year: Number(album["first-release-date"]),
+          listeners: null,
+          type: null,
+          secondaryTypes: [],
         });
       }
     }
@@ -577,42 +638,112 @@ export class FlowTrackSource {
     );
   }
 
+  _selectMetadataYearTrack(
+    albumTracks: Awaited<ReturnType<FlowTrackSource["_getMetadataAlbumTrackList"]>>,
+    topKeys: ReadonlySet<string>,
+    topMbids: ReadonlySet<string>,
+    deepDive: boolean,
+  ): {
+    priority: YearFallbackCandidate["priority"];
+    track: Awaited<ReturnType<FlowTrackSource["_getMetadataAlbumTrackList"]>>[number] | undefined;
+  } {
+    if (deepDive) return { priority: "fallback", track: shuffle(albumTracks)[0] };
+    const known = albumTracks.filter(
+      (track) =>
+        topKeys.has(this._releaseKey(track.title)) ||
+        Boolean(track.recordingId && topMbids.has(track.recordingId)),
+    );
+    if (known.length > 0) return { priority: "top", track: shuffle(known)[0] };
+    const popular = albumTracks.filter((track) => track.popular);
+    if (popular.length > 0) return { priority: "popular", track: shuffle(popular)[0] };
+    return { priority: "fallback", track: shuffle(albumTracks)[0] };
+  }
+
   async _pickFallbackTrackFromYearRelease(
-    release: {
-      albumMbid: string | null;
-      deezerId: number | null;
-      title: string;
-      year: number;
-    },
+    release: YearRelease,
     isOwned: (title: string) => boolean,
-  ): Promise<TrackPick | null> {
+    topTracks: ArtistTopTrack[],
+    deepDive: boolean,
+  ): Promise<YearFallbackCandidate | null> {
+    const topKeys = new Set(topTracks.map((track) => this._releaseKey(track.name)));
+    const topMbids = new Set(
+      topTracks.map((track) => String(track.mbid || "").trim()).filter(Boolean),
+    );
     if (release.albumMbid) {
       const albumTracks = (
-        await getAlbumTracksByAlbumMbid(release.albumMbid).catch(() => [])
+        await this._getMetadataAlbumTrackList(release.albumMbid).catch(() => [])
       ).filter((track) => track.title && !isOwned(track.title));
-      const track = shuffle(albumTracks)[0];
+      const { priority, track } = this._selectMetadataYearTrack(
+        albumTracks,
+        topKeys,
+        topMbids,
+        deepDive,
+      );
       if (!track) return null;
       return {
-        trackName: track.title,
-        albumName: release.title,
-        albumMbid: release.albumMbid,
-        trackMbid: track.recordingId || null,
-        durationMs: track.durationMs ?? null,
-        releaseYear: String(release.year),
+        priority,
+        pick: {
+          trackName: track.title,
+          albumName: release.title,
+          albumMbid: release.albumMbid,
+          trackMbid: track.recordingId || null,
+          durationMs: track.durationMs ?? null,
+          releaseYear: String(release.year),
+        },
       };
     }
     if (release.deezerId == null) return null;
-    const albumTracks = (await deezerGetAlbumTracks(release.deezerId)).filter(
+    const albumTracks = (await deezerGetAlbumTracks(release.deezerId).catch(() => [])).filter(
       (track) => !isOwned(track.trackName),
     );
-    const track = [...albumTracks].sort((left, right) => right.rank - left.rank)[0];
+    const known = deepDive
+      ? []
+      : albumTracks.filter((track) => topKeys.has(this._releaseKey(track.trackName)));
+    let track: (typeof albumTracks)[number] | undefined;
+    if (deepDive) track = shuffle(albumTracks)[0];
+    else if (known.length > 0) track = shuffle(known)[0];
+    else track = [...albumTracks].sort((left, right) => right.rank - left.rank)[0];
     if (!track) return null;
     return {
-      trackName: track.trackName,
-      albumName: release.title,
-      durationMs: track.duration_ms,
-      releaseYear: String(release.year),
+      priority: known.length > 0 ? "top" : "fallback",
+      pick: {
+        trackName: track.trackName,
+        albumName: release.title,
+        durationMs: track.duration_ms,
+        releaseYear: String(release.year),
+      },
     };
+  }
+
+  _orderYearFallbackReleases(releases: YearRelease[], deepDive: boolean) {
+    if (deepDive) return shuffle(releases);
+    const isLiveOrCompilation = (release: YearRelease) =>
+      [release.type, ...release.secondaryTypes]
+        .map((type) =>
+          String(type || "")
+            .trim()
+            .toLowerCase(),
+        )
+        .some((type) => type === "live" || type === "compilation");
+    return [...releases].sort((left, right) => {
+      const quality = Number(isLiveOrCompilation(left)) - Number(isLiveOrCompilation(right));
+      return quality || (right.listeners ?? 0) - (left.listeners ?? 0);
+    });
+  }
+
+  _selectBestYearFallback(
+    fallbackPicks: readonly (YearFallbackCandidate | null)[],
+    deepDive: boolean,
+  ) {
+    const available = fallbackPicks.filter(
+      (candidate): candidate is YearFallbackCandidate => candidate !== null,
+    );
+    if (deepDive) return available[0]?.pick ?? null;
+    const known = available.find((candidate) => candidate.priority === "top");
+    if (known) return known.pick;
+    const popular = available.find((candidate) => candidate.priority === "popular");
+    if (popular) return popular.pick;
+    return available[0]?.pick ?? null;
   }
 
   async _pickTrackInYears(
@@ -631,8 +762,9 @@ export class FlowTrackSource {
         ? byMbid.get(track.albumMbid)
         : byTitle.get(this._releaseKey(track.albumName));
     const isOwned = (title: string) => owned?.ownedTitles.has(title.trim().toLowerCase()) === true;
+    const topTracks = await this._getArtistTopTrackList(artistName, artistMbid);
     const hit = this._pickTrackFromRanges(
-      await this._getArtistTopTrackList(artistName, artistMbid),
+      topTracks,
       this._deepDiveRanges(deepDive),
       (track) => Boolean(releaseFor(track)) && !isOwned(track.name),
     );
@@ -647,8 +779,15 @@ export class FlowTrackSource {
         releaseYear: String(hitRelease.year),
       };
     }
-    const release = shuffle(releases)[0];
-    return release ? this._pickFallbackTrackFromYearRelease(release, isOwned) : null;
+    const orderedReleases = this._orderYearFallbackReleases(releases, deepDive);
+    const fallbackPicks = await Promise.all(
+      orderedReleases
+        .slice(0, 3)
+        .map((release) =>
+          this._pickFallbackTrackFromYearRelease(release, isOwned, topTracks, deepDive),
+        ),
+    );
+    return this._selectBestYearFallback(fallbackPicks, deepDive);
   }
 
   async _pickTrack(
@@ -764,29 +903,38 @@ export class FlowTrackSource {
   _assembleFlowPlan({
     candidateMap,
     excludeArtistKeys,
+    lastRunArtistKeys = new Set(),
     targetSize,
     sourceTargets,
   }: {
     candidateMap: Record<FlowSource, FlowTrackEntry[]>;
     excludeArtistKeys: ReadonlySet<string>;
+    lastRunArtistKeys?: ReadonlySet<string>;
     targetSize: number;
     sourceTargets: Record<FlowSource, number>;
   }) {
     const orderedSources: FlowSource[] = ["newReleases", "focus", "mix", "discover", "trending"];
+    const favorites = candidateMap.favorites.slice(
+      0,
+      Math.min(sourceTargets.favorites, targetSize),
+    );
+    const differentSong = notFavoriteSong(favorites);
+    const pool = (source: FlowSource) => candidateMap[source].filter(differentSong);
+    const otherSize = targetSize - favorites.length;
     const usedArtistKeys = new Set(excludeArtistKeys);
     const primaryTracks = orderedSources.flatMap((source) =>
-      this._selectFromCandidates(candidateMap[source], sourceTargets[source], usedArtistKeys),
+      this._selectFromCandidates(pool(source), sourceTargets[source], usedArtistKeys),
     );
-    if (primaryTracks.length < targetSize) {
+    if (primaryTracks.length < otherSize) {
       primaryTracks.push(
         ...this._selectFromCandidates(
-          orderedSources.flatMap((source) => candidateMap[source]),
-          targetSize - primaryTracks.length,
+          lastRunLast(orderedSources.flatMap(pool), lastRunArtistKeys),
+          otherSize - primaryTracks.length,
           usedArtistKeys,
         ),
       );
     }
-    return { primaryTracks: primaryTracks.slice(0, targetSize) };
+    return { primaryTracks: interleaveFavorites(favorites, primaryTracks.slice(0, otherSize)) };
   }
 
   _buildFilters(flow: FlowRunSpec, blockedTags: ReadonlySet<string>): FlowFilters {
@@ -805,7 +953,7 @@ export class FlowTrackSource {
     };
   }
 
-  async buildFlowRunPlan(flow: FlowRunSpec) {
+  async buildFlowRunPlan(flow: FlowRunSpec, lastRunArtists: readonly LastRunTrack[] = []) {
     const requestedSize = Number(flow.size || 0);
     const targetSize =
       Number.isFinite(requestedSize) && requestedSize > 0 ? Math.round(requestedSize) : 30;
@@ -824,6 +972,14 @@ export class FlowTrackSource {
       deepDive: flow.deepDive === true,
       filters: this._buildFilters(flow, blockedTags),
       blockedTags,
+      lastRunArtistKeys: buildArtistMatchKeySet(
+        lastRunArtists.map(({ artistName, artistMbid, artistAliases }) => ({
+          artistName,
+          artistMbid,
+          artistAliases,
+        })),
+      ),
+      lastRunSongKeys: lastRunSongKeys(lastRunArtists),
     };
     const sources: Record<FlowSource, (limit: number) => Promise<FlowTrackEntry[]>> = {
       discover: (limit) =>
@@ -832,15 +988,22 @@ export class FlowTrackSource {
       trending: (limit) =>
         this.getTrendingTracks(limit, { ...base, excludeArtistKeys: outsideLibrary }),
       focus: (limit) =>
-        this.getFocusTracks(limit, flow, { ...base, excludeArtistKeys: outsideLibrary }),
+        this.getFocusTracks(limit, flow, {
+          ...base,
+          excludeArtistKeys,
+          libraryArtistKeys,
+        }),
       newReleases: (limit) => this.getNewReleaseTracks(limit, { ...base, excludeArtistKeys }),
+      favorites: (limit) => this.getFavoriteTracks(limit, base),
     };
     const harvested = await Promise.all(
       FLOW_SOURCES.map(async (source) => {
         if (sourceTargets[source] <= 0) return [];
         try {
           return await sources[source](
-            Math.max(targetSize, this._harvestLimitFor(sourceTargets[source])),
+            source === "favorites"
+              ? sourceTargets.favorites
+              : Math.max(targetSize, this._harvestLimitFor(sourceTargets[source])),
           );
         } catch (error) {
           logger.warn(
@@ -857,15 +1020,75 @@ export class FlowTrackSource {
       trending: [],
       focus: [],
       newReleases: [],
+      favorites: [],
     };
     FLOW_SOURCES.forEach((source, index) => {
       candidateMap[source] = harvested[index] ?? [];
     });
-    return this._assembleFlowPlan({ candidateMap, excludeArtistKeys, targetSize, sourceTargets });
+    return this._assembleFlowPlan({
+      candidateMap,
+      excludeArtistKeys,
+      lastRunArtistKeys: base.lastRunArtistKeys,
+      targetSize,
+      sourceTargets,
+    });
+  }
+
+  async getFavoriteTracks(
+    limit: number,
+    context: Partial<SourceContext> = {},
+    {
+      random = Math.random,
+      stat,
+    }: { random?: () => number; stat?: (path: string) => Promise<unknown> } = {},
+  ) {
+    const { ownerUserId, filters, lastRunSongKeys } = { ...DEFAULT_CONTEXT, ...context };
+    const userId = ownerUserId ?? this._firstActiveAdminId();
+    if (userId == null || limit <= 0) return [];
+    const blocked = getBlockedArtistKeys(String(userId));
+    const now = Date.now();
+    const candidates = loadFavoriteCandidates(
+      userId,
+      now,
+      (copy) =>
+        !matchesArtistKeys(copy, blocked) &&
+        this._matchesYearRange(copy.releaseYear, filters.yearFrom, filters.yearTo),
+    );
+    const ranked = rankFavorites(candidates, {
+      heard: recentlyHeard(userId, now - ON_REPEAT_MS),
+      lastRunSongKeys,
+      random,
+    });
+    const mbids = new Map<string, string>();
+    for (const { artistName, artistMbid } of ranked) {
+      if (artistMbid && !mbids.has(artistName)) mbids.set(artistName, artistMbid);
+    }
+    const keepArtists =
+      filters.tags.size > 0 || filters.excludeTags.size > 0
+        ? async (names: string[]) => {
+            const entries = names.map((name) => ({
+              name,
+              artist: { name, artistMbid: mbids.get(name) ?? null },
+            }));
+            const kept = await this._keepByTags(entries, filters, undefined);
+            return new Set(kept.map((entry) => entry.name));
+          }
+        : undefined;
+    const picks = await pickFavorites(ranked, limit, {
+      batchSize: HARVEST_BATCH,
+      artistLimit: FILTERED_ARTIST_LIMIT,
+      stat,
+      keepArtists,
+    });
+    return picks.flatMap((pick) => {
+      const reason = pick.favorited ? "One of your favorites" : "One you play often";
+      const entry = this._buildTrackEntry({ ...pick, reason });
+      return entry ? [{ ...entry, libraryFile: { path: pick.path, readOnly: pick.readOnly } }] : [];
+    });
   }
 
   async getDiscoverTracks(limit: number, context: Partial<SourceContext> = {}) {
-    const { ownerUserId, deepDive, filters, excludeArtistKeys, blockedTags } = {
+    const { ownerUserId, deepDive, filters, excludeArtistKeys, blockedTags, lastRunArtistKeys } = {
       ...DEFAULT_CONTEXT,
       ...context,
     };
@@ -885,12 +1108,17 @@ export class FlowTrackSource {
         reason: seed ? `Similar to ${seed}` : "Recommended for you",
       };
     });
-    return this._harvestArtists(rankedWindows(artists, limit), limit, {
-      filters,
-      excludeArtistKeys,
-      blockedTags,
-      pick: (artist, name) => this._pickTrack(name, filters, deepDive, null, artistMbidOf(artist)),
-    });
+    return this._harvestArtists(
+      lastRunLast(rankedWindows(artists, limit), lastRunArtistKeys),
+      limit,
+      {
+        filters,
+        excludeArtistKeys,
+        blockedTags,
+        pick: (artist, name) =>
+          this._pickTrack(name, filters, deepDive, null, artistMbidOf(artist)),
+      },
+    );
   }
 
   async _getTrendingChart(limit: number) {
@@ -982,13 +1210,19 @@ export class FlowTrackSource {
   }
 
   async getMixTracks(limit: number, context: Partial<SourceContext> = {}) {
-    const { deepDive, filters, excludeArtistKeys } = { ...DEFAULT_CONTEXT, ...context };
+    const { deepDive, filters, excludeArtistKeys, lastRunArtistKeys } = {
+      ...DEFAULT_CONTEXT,
+      ...context,
+    };
     const artists = this._getLibraryArtists();
     if (artists.length === 0) {
       throw new Error("No artists in library. Add artists to enable Mix.");
     }
     return this._harvestArtists(
-      shuffle(artists).map((artist) => ({ ...artist, reason: "In your Library" })),
+      lastRunLast(shuffle(artists), lastRunArtistKeys).map((artist) => ({
+        ...artist,
+        reason: "In your Library",
+      })),
       limit,
       {
         filters,
@@ -1021,30 +1255,48 @@ export class FlowTrackSource {
         artists: await this._getTagArtists(tag, perGroup).catch(() => []),
       })),
     ]);
-    const pool: HarvestArtist[] = [];
-    const pooledKeys = new Set<string>();
+    const ranked: { artist: HarvestArtist; score: number; groups: Set<number> }[] = [];
+    const byKey = new Map<string, (typeof ranked)[number]>();
     const deepest = Math.max(0, ...groups.map((group) => group.artists.length));
     for (let rank = 0; rank < deepest; rank += 1) {
-      for (const { reason, artists } of groups) {
-        const name = String(artists[rank]?.name || "").trim();
+      for (const [groupIndex, { reason, artists }] of groups.entries()) {
+        const candidate = artists[rank];
+        if (!candidate) continue;
+        const name = candidate.name.trim();
+        if (!name) continue;
         const artist = {
           name,
-          artistMbid: String(artists[rank]?.mbid || "").trim() || null,
+          artistMbid: candidate.mbid?.trim() || null,
           reason,
         };
-        if (!this._artistKey(name) || matchesArtistKeys(artist, pooledKeys)) continue;
-        artistMatchKeys(artist).forEach((key) => pooledKeys.add(key));
-        pool.push(artist);
+        let entry = artistProbeKeys(artist)
+          .map((key) => byKey.get(key))
+          .find((match) => match !== undefined);
+        if (!entry) {
+          entry = { artist, score: 0, groups: new Set() };
+          ranked.push(entry);
+          for (const key of artistMatchKeys(artist)) {
+            byKey.set(key, byKey.get(key) ?? entry);
+          }
+        }
+        if (entry.groups.has(groupIndex)) continue;
+        entry.groups.add(groupIndex);
+        entry.score += 1 / (FOCUS_RANK_DAMPING + rank);
       }
     }
-    return pool;
+    return ranked.sort((left, right) => right.score - left.score).map((entry) => entry.artist);
   }
 
   async getFocusTracks(limit: number, flow: FlowRunSpec, context: Partial<SourceContext> = {}) {
-    const { ownerUserId, deepDive, filters, excludeArtistKeys, blockedTags } = {
-      ...DEFAULT_CONTEXT,
-      ...context,
-    };
+    const {
+      ownerUserId,
+      deepDive,
+      filters,
+      excludeArtistKeys,
+      libraryArtistKeys,
+      blockedTags,
+      lastRunArtistKeys,
+    } = { ...DEFAULT_CONTEXT, ...context };
     const seeds = dedupeNames([
       ...(flow.relatedArtists ?? []),
       ...(flow.recentListening && ownerUserId != null
@@ -1052,11 +1304,34 @@ export class FlowTrackSource {
         : []),
     ]);
     if (limit <= 0 || (filters.tags.size === 0 && seeds.length === 0)) return [];
-    return this._harvestArtists(await this._buildFocusArtistPool(seeds, limit, filters), limit, {
+    const pool = await this._buildFocusArtistPool(seeds, limit, filters);
+    const typed = dedupeNames(flow.relatedArtists ?? []).filter((seed) => !this._isMbid(seed));
+    const library = typed.length > 0 ? this._getLibraryArtists() : [];
+    const added = typed.map((seed) => {
+      const keys = buildArtistMatchKeySet([{ artistName: seed }]);
+      const owned = library.find((artist) => matchesArtistKeys(artist, keys));
+      return {
+        ...owned,
+        name: owned?.name ?? owned?.artistName ?? seed,
+        reason: "Artist you added",
+      };
+    });
+    const candidates = [
+      ...shuffle(added),
+      ...pool.filter((artist) => !matchesArtistKeys(artist, libraryArtistKeys)),
+    ];
+    return this._harvestArtists(lastRunLast(candidates, lastRunArtistKeys), limit, {
       filters,
       excludeArtistKeys,
       blockedTags,
-      pick: (artist, name) => this._pickTrack(name, filters, deepDive, null, artistMbidOf(artist)),
+      pick: async (artist, name) =>
+        this._pickTrack(
+          name,
+          filters,
+          deepDive,
+          artist.id != null ? await this._getLibraryOwnership(artist.id) : null,
+          artistMbidOf(artist),
+        ),
     });
   }
 
