@@ -209,6 +209,7 @@ export default function LoungeActiveSync({
   const ingestedGuestEntriesRef = useRef<Set<string>>(new Set());
   const lastHostFingerprintRef = useRef<string | null>(null);
   const lastListenerEntryRef = useRef<string | null>(null);
+  const unfollowableEntryRef = useRef<string | null>(null);
   const cancelPublishRef = useRef<(() => void) | null>(null);
 
   const isHostingTab = role === "host" && Boolean(wsClientId) && lounge.hostClientId === wsClientId;
@@ -360,6 +361,22 @@ export default function LoungeActiveSync({
     [onClearLounge, showInfo],
   );
 
+  const followHostTrack = useCallback(
+    (
+      currentAudio: ReturnType<typeof useAudioQueue>,
+      active: LoungeSnapshot,
+      track: LoungeTrack,
+    ) => {
+      if (loadListenerTrack(currentAudio, active, track, clockOffsetRef.current)) {
+        lastListenerEntryRef.current = track.entryId;
+      } else if (unfollowableEntryRef.current !== track.entryId) {
+        unfollowableEntryRef.current = track.entryId;
+        showInfo(`Can't play "${track.title}" with the host yet. It may still be downloading.`);
+      }
+    },
+    [clockOffsetRef, showInfo],
+  );
+
   const syncListenerPlayback = useCallback(() => {
     if (role !== "listener") return;
     const active = loungeRef.current;
@@ -376,9 +393,7 @@ export default function LoungeActiveSync({
     }
 
     if (lastListenerEntryRef.current !== track.entryId) {
-      if (loadListenerTrack(currentAudio, active, track, clockOffsetRef.current)) {
-        lastListenerEntryRef.current = track.entryId;
-      }
+      followHostTrack(currentAudio, active, track);
       return;
     }
 
@@ -388,7 +403,7 @@ export default function LoungeActiveSync({
       return;
     }
     syncListenerDrift(currentAudio, active, clockOffsetRef.current);
-  }, [clockOffsetRef, leaveOnLocalPlayback, role]);
+  }, [clockOffsetRef, followHostTrack, leaveOnLocalPlayback, role]);
 
   useEffect(() => {
     if (role !== "listener") return undefined;
