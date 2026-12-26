@@ -167,6 +167,18 @@ function optionalTrimmed(value: string | null | undefined): string | null {
   return value?.trim() || null;
 }
 
+// Host clients send artwork URLs already carrying their own session credentials.
+function artworkUrlWithoutCredentials(value: string | null | undefined): string | null {
+  const url = optionalTrimmed(value);
+  if (!url) return null;
+  const at = url.indexOf("?");
+  if (at < 0) return url;
+  const params = new URLSearchParams(url.slice(at + 1));
+  for (const name of ["token", "api_key", "st"]) params.delete(name);
+  const query = params.toString();
+  return query ? `${url.slice(0, at)}?${query}` : url.slice(0, at);
+}
+
 function optionalDurationMs(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value)
     ? Math.max(0, Math.round(value))
@@ -622,7 +634,7 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
       trackMbid: optionalTrimmed(input.trackMbid),
       albumMbid: optionalTrimmed(input.albumMbid),
       artistMbid: optionalTrimmed(input.artistMbid),
-      artworkUrl: optionalTrimmed(input.artworkUrl),
+      artworkUrl: artworkUrlWithoutCredentials(input.artworkUrl),
       guestStreamable: localPlayable || hasPlaylistJob,
       addedBy: existingByEntryId?.get(input.entryId)?.addedBy ?? addedBy,
     };

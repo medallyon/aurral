@@ -271,6 +271,7 @@ describe("lounge service", () => {
           album: "Discovery",
           libraryTrackId: local.trackId,
           libraryAlbumId: local.albumId,
+          artworkUrl: `/api/library/albums/${local.albumId}/cover?v=abc&token=host-secret&st=x&api_key=k`,
         },
         isPlaying: true,
         positionMs: 0,
@@ -278,6 +279,10 @@ describe("lounge service", () => {
       queue: [],
     });
     assert.equal(hosted.playback.currentTrack?.guestStreamable, true);
+    assert.equal(
+      hosted.playback.currentTrack?.artworkUrl,
+      `/api/library/albums/${local.albumId}/cover?v=abc`,
+    );
     assert.equal(lists.at(-1)?.length, 1);
 
     const shareToken = hosted.inviteUrl!.split("/").at(-1)!;
