@@ -2,11 +2,8 @@ import { maximumWeightColumns } from "../maximumWeightColumns.ts";
 import { distance } from "fastest-levenshtein";
 import {
   checkVariantCompatibility,
-  compareVariantProfiles,
-  extractVariants,
   isPromoGroup,
   prepareVariantRequest,
-  RELEASE_MIX_VARIANTS,
 } from "./semanticPolicy.ts";
 import { foldDiacritics, hasNonAscii, symbolText } from "../providers/metadataRanking.ts";
 import {
@@ -128,6 +125,17 @@ export function titleMatchText(title: string | null | undefined) {
   return normalizeMatchText(title) || symbolText(title);
 }
 
+// Titles such as "/" and "..." have only punctuation to compare. File names
+// replace it, so a caller that reads those treats such a title as unknown.
+export function exactTitleText(title: string | null | undefined) {
+  return (
+    titleMatchText(title) ||
+    String(title || "")
+      .normalize("NFKC")
+      .replace(/\s+/gu, "")
+  );
+}
+
 function listingDisc(segments: string[], encoded: number | null, album: string | null | undefined) {
   const disc = encoded ?? discFolderNumber(segments.at(-2), { album });
   return typeof disc === "number" && Number.isInteger(disc) && disc > 0 ? { discNumber: disc } : {};
@@ -205,16 +213,12 @@ export function keySimilarity(a: string | null | undefined, b: string | null | u
   if (a.length > 512 || b.length > 512) return 0;
   if (a === b) return 1;
   if (
-    (!isAsciiAlnumCode(a.charCodeAt(0)) && /^\p{S}/u.test(a)) ||
-    (!isAsciiAlnumCode(b.charCodeAt(0)) && /^\p{S}/u.test(b))
+    (!isAsciiAlnumCode(a.charCodeAt(0)) && /^[\p{S}\p{P}]/u.test(a)) ||
+    (!isAsciiAlnumCode(b.charCodeAt(0)) && /^[\p{S}\p{P}]/u.test(b))
   ) {
     return 0;
   }
   return 1 - distance(a, b) / Math.max(a.length, b.length);
-}
-
-function similarity(left: string | null | undefined, right: string | null | undefined) {
-  return keySimilarity(normalizeMatchText(left), normalizeMatchText(right));
 }
 
 const VARIANT_PATTERNS = [
@@ -229,9 +233,9 @@ const VARIANT_PATTERNS = [
   "nightcore",
 ].map((variant) => ({ variant, pattern: new RegExp(`\\b${variant}\\b`, "u") }));
 
-const MIX_VARIANT_PATTERN = /\b(extended|radio|club|dance|single|album) mix\b/u;
+const MIX_VARIANT_PATTERN = /\b(extended|radio|club|dance|single) mix\b/u;
 
-function variants(title: string | null | undefined) {
+export function titleVersions(title: string | null | undefined) {
   const normalized = normalizeMatchText(title);
   if (!normalized) return [];
   const found: string[] = [];
@@ -398,7 +402,7 @@ type PreparedTitleVariant = {
 function toPreparedTitleVariant(raw: string | null | undefined): PreparedTitleVariant | null {
   const stripped = stripMatchTitleNoise(raw);
   const core = normalizeMatchText(stripped);
-  const key = core || symbolText(stripped);
+  const key = exactTitleText(stripped);
   if (!key) return null;
   const mixed = isMixedScript(stripped);
   const renditions = mixed
@@ -432,7 +436,7 @@ export function prepareRecordingRequest(request: RecordingRequest) {
     .map(toPreparedTitleVariant)
     .filter((entry): entry is PreparedTitleVariant => entry !== null);
   const coreTitles = titleVariants.map((entry) => entry.core).filter(Boolean);
-  const requestedEditVariants = variants(request.title).filter(
+  const requestedEditVariants = titleVersions(request.title).filter(
     (variant) => EDIT_VARIANTS.has(variant) || variant.endsWith("-mix"),
   );
   return {
@@ -450,8 +454,6 @@ export function prepareRecordingRequest(request: RecordingRequest) {
       secondaryTypes: asNames(request.secondaryTypes),
       releaseTracks: request.releaseTracks,
     }),
-    titleKey: titleKey(request.title),
-    titleKeys: [...new Set(titleVariants.map((entry) => entry.key))],
     performerKeys: requestedArtistKeys(requestPerformers(request)),
   };
 }
@@ -479,11 +481,11 @@ function variantContradictions(
 }
 
 // The shared policy accepts an undeclared copy of a requested edit or mix
-// and does not know a bare "(Edit)" or a radio, dance, single, or album mix.
+// and does not know a bare "(Edit)" or a radio, dance, or single mix.
 const EDIT_VARIANTS = new Set(["edit", "remix"]);
 
 function editContradiction(requested: string[], candidateTitle: string | null | undefined) {
-  const candidateVariants = variants(candidateTitle);
+  const candidateVariants = titleVersions(candidateTitle);
   for (const variant of candidateVariants) {
     if ((variant === "edit" || variant.endsWith("-mix")) && !requested.includes(variant)) {
       return variant;
@@ -902,8 +904,8 @@ export function isSiblingTrackPosition(
   }
   const siblingTitle = request.albumTrackTitles?.[actual - 1];
   if (!siblingTitle) return false;
-  const title = titleMatchText(request.title);
-  return titleMatchText(siblingTitle) !== title || listPlacesRequest(request, expected, title);
+  const title = exactTitleText(request.title);
+  return exactTitleText(siblingTitle) !== title || listPlacesRequest(request, expected, title);
 }
 
 // A repeated title is told apart by position alone, which needs a list that
@@ -911,7 +913,7 @@ export function isSiblingTrackPosition(
 function listPlacesRequest(request: RecordingRequest, expected: number, title: string) {
   return (
     Number(request.discNumber || 1) === 1 &&
-    titleMatchText(request.albumTrackTitles?.[expected - 1]) === title
+    exactTitleText(request.albumTrackTitles?.[expected - 1]) === title
   );
 }
 
@@ -1040,64 +1042,7 @@ export function titleSimilarity(
   return keySimilarity(titleKey(requested), titleKey(offered));
 }
 
-const spelledOut = (title: string | null | undefined) =>
-  String(title || "").replace(/&/gu, " and ");
-
-const songWords = (title: string | null | undefined) =>
-  normalizeMatchText(
-    spelledOut(title)
-      .replace(/\s*[([][^)\]]*[)\]]/gu, " ")
-      .split(/\s(?:-|–|—)\s|\s(?:feat\.?|ft\.?|featuring)\s/iu)[0],
-  )
-    .split(" ")
-    .filter(Boolean);
-
-const holdsWords = (outer: string[], inner: string[]) =>
-  inner.length * 2 >= outer.length &&
-  outer.some((_, start) => inner.every((word, offset) => outer[start + offset] === word));
-
 export const withoutGuests = (title: string | null | undefined) =>
   String(title || "")
     .replace(BRACKETED_GUEST_CREDIT, " ")
     .replace(/\s(?:feat\.?|ft\.?|featuring)\s[^([\-–—]*/giu, " ");
-
-// A guest's name, such as "feat. Live", says nothing about the version.
-const isOtherVersion = (
-  leftTitle: string | null | undefined,
-  rightTitle: string | null | undefined,
-) => {
-  const [left, right] = [leftTitle, rightTitle].map(withoutGuests);
-  const version = (title: string | null | undefined) =>
-    variants(title)
-      .filter((variant) => variant !== "cover")
-      .join("|");
-  const contradicts = (expected: string | null | undefined, actual: string | null | undefined) =>
-    compareVariantProfiles(extractVariants(expected), extractVariants(actual)).contradictions.some(
-      (variant) => variant !== "cover" && !RELEASE_MIX_VARIANTS.has(variant),
-    );
-  return version(left) !== version(right) || contradicts(left, right) || contradicts(right, left);
-};
-
-// At one place on an album, two titles name the same song when they differ
-// only in spelling, such as "&" for "and" or a space between words, in a note
-// in brackets or after a dash, or in words one adds, and neither is a live, sped-up, edited, or other version the other is
-// not. A note that the artist covers the song changes nothing on their own
-// album.
-export function isSameSongAtPlace(
-  left: string | null | undefined,
-  right: string | null | undefined,
-) {
-  if (isOtherVersion(left, right)) return false;
-  const [a, b] = [songWords(left), songWords(right)];
-  if (!a.length || !b.length) return false;
-  const allWords = (title: string | null | undefined) =>
-    normalizeMatchText(spelledOut(title)).split(" ");
-  const allA = allWords(left);
-  const allB = allWords(right);
-  return (
-    a.join("") === b.join("") ||
-    holdsWords(allB, a) ||
-    holdsWords(allA, b) ||
-    similarity(a.join(" "), b.join(" ")) >= 0.8
-  );
-}

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { db } from "../../config/db-sqlite.ts";
+import { syncLibraryRollups } from "../../config/library-rollups.ts";
 import {
   syncAlbumGenreIndex,
   syncArtistGenreIndex,
@@ -13,7 +14,8 @@ import {
 import { flowPlaylistConfig } from "../playlists/flowPlaylistConfig.ts";
 import { artistMbidsFromTag, isVariousArtistsCredit } from "../../../lib/artistCredit.ts";
 import { isRecord } from "../../../lib/isRecord.ts";
-import { isSameSongAtPlace, MATCH_POLICY, readIsrc } from "../trackMatching/nativeMatcher.ts";
+import { readIsrc } from "../trackMatching/nativeMatcher.ts";
+import { isSameSongAtPlace } from "../trackMatching/songIdentity.ts";
 import { readRawLibraryMetadata } from "../libraryMetadata.ts";
 import {
   removeLibrarySearchDocument,
@@ -41,6 +43,7 @@ import {
   isSameSong,
   isScanSearchSynced,
   markScanSearchSynced,
+  queueBatchSearchTrack,
   MBID_GLOB,
   MBID_PATTERN,
   moveLibraryArtistMarks,
@@ -226,6 +229,7 @@ export function assignLibraryArtistMbid(artistId: number, mbid: string) {
       .get(key, mbid, key);
     if (resolved) {
       mergeLibraryArtistInto(fallback, resolved, { syncSearch: true });
+      syncLibraryRollups(db);
       return resolved;
     }
     moveLibraryArtistMarks(fallback.identity_key, key);
@@ -237,6 +241,7 @@ export function assignLibraryArtistMbid(artistId: number, mbid: string) {
       indexScanResolvedArtist(updated);
       syncArtistGenreIndex(db, updated);
     }
+    syncLibraryRollups(db);
     return fallback;
   })();
   if (artist) invalidateLibraryCache();
@@ -265,6 +270,7 @@ export function setLibraryArtistMbid(artistId: number, mbid: string | null) {
       ).run(stringify({ ...targetMetadata, mbidSource: "manual" }), now(), target.id);
       const updatedTarget = selectArtistByIdStmt.get(target.id);
       if (updatedTarget) syncArtistGenreIndex(db, updatedTarget);
+      syncLibraryRollups(db);
       return { artist: updatedTarget, mergedArtistId: artist.id };
     }
     moveLibraryArtistMarks(artist.identity_key, key);
@@ -276,6 +282,7 @@ export function setLibraryArtistMbid(artistId: number, mbid: string | null) {
     ).run(key, mbid || null, stringify({ ...kept, mbidSource: "manual" }), now(), artist.id);
     const updatedArtist = selectArtistByIdStmt.get(artist.id);
     if (updatedArtist) syncArtistGenreIndex(db, updatedArtist);
+    syncLibraryRollups(db);
     return { artist: updatedArtist };
   })();
   if (result.artist) {
@@ -836,7 +843,9 @@ export function upsertLibraryTrack(options: UpsertLibraryTrackOptions) {
   const { row, changed } = runInTransaction(() => {
     const existing = selectTrackByKeyStmt.get(input.key);
     if (existing && isTrackUnchanged(existing, input)) {
-      if (input.syncSearch) syncLibrarySearchTrack(existing.id);
+      if (input.syncSearch && !queueBatchSearchTrack(existing.id)) {
+        syncLibrarySearchTrack(existing.id);
+      }
       return { row: existing, changed: false };
     }
     const upserted = upsertLibraryTrackStmt.get(
@@ -853,7 +862,9 @@ export function upsertLibraryTrack(options: UpsertLibraryTrackOptions) {
     );
     if (!upserted) throw new Error(`Failed to upsert library track: ${input.key}`);
     syncTrackGenreIndex(db, upserted, undefined, !existing);
-    if (input.syncSearch) syncLibrarySearchTrack(upserted.id);
+    if (input.syncSearch && !queueBatchSearchTrack(upserted.id)) {
+      syncLibrarySearchTrack(upserted.id);
+    }
     return { row: upserted, changed: true };
   });
   if (changed) invalidateLibraryCache();
@@ -956,7 +967,9 @@ export function linkLibraryAlbumTrack(link: AlbumTrackLink) {
     const written = writeAlbumTrackLink(link);
     if (link.saved) markAlbumTrackSavedStmt.run({ albumId: link.albumId, trackId: link.trackId });
     if (written) touchLibraryAlbum(link.albumId);
-    if (link.syncSearch !== false) syncLibrarySearchTrack(link.trackId);
+    if (link.syncSearch !== false && !queueBatchSearchTrack(link.trackId)) {
+      syncLibrarySearchTrack(link.trackId);
+    }
     return written;
   });
   if (changed) invalidateLibraryCache();
@@ -1364,20 +1377,10 @@ type AlbumTrackQuery = {
   durationMs?: number | null;
 };
 
-// Similar titles at one position are different songs when their ISRCs differ
-// or their files run to different lengths.
-function conflictsWithFile(track: MatchableTrack, query: AlbumTrackQuery) {
-  if (
-    track.file_duration_ms &&
-    query.durationMs &&
-    Math.abs(track.file_duration_ms - query.durationMs) > MATCH_POLICY.maxDurationGapMs
-  )
-    return true;
-  if (!query.isrc) return false;
+const listedIsrc = (track: MatchableTrack) => {
   const { tags } = readRawLibraryMetadata(track.metadata_json);
-  const listedIsrc = isRecord(tags) ? readIsrc(tags.isrcs) : null;
-  return Boolean(listedIsrc && listedIsrc !== query.isrc);
-}
+  return isRecord(tags) ? readIsrc(tags.isrcs) : null;
+};
 
 // A file without a recording ID is the album's song at its place, even
 // spelled another way, or with its title when either has no place; the
@@ -1400,8 +1403,14 @@ export function matchLibraryAlbumTrack<T extends MatchableTrack>(
                   titles.some(
                     (candidate) =>
                       isSameSong(entryTitle, candidate) ||
-                      (isSameSongAtPlace(entryTitle, candidate) &&
-                        !conflictsWithFile(track, query)),
+                      isSameSongAtPlace(
+                        {
+                          title: entryTitle,
+                          durationMs: track.file_duration_ms,
+                          isrc: listedIsrc(track),
+                        },
+                        { title: candidate, durationMs: query.durationMs, isrc: query.isrc },
+                      ),
                   ),
                 )
             : entryTitles.some((entryTitle) =>

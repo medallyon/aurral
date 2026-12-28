@@ -48,7 +48,7 @@ const storageHealthResultSchema = v.looseObject({
   sections: v.array(storageHealthSectionSchema),
 });
 
-export type StorageHealthStep = v.InferOutput<typeof storageHealthStepSchema>;
+type StorageHealthStep = v.InferOutput<typeof storageHealthStepSchema>;
 type StorageHealthSection = v.InferOutput<typeof storageHealthSectionSchema>;
 type StorageHealthResult = v.InferOutput<typeof storageHealthResultSchema>;
 
@@ -336,7 +336,6 @@ function getStorageHealthCacheKey() {
     downloadTrackerRevision: downloadTracker.getRevision(),
     env: {
       LIBRARY_FOLDER: process.env.LIBRARY_FOLDER || "",
-      DOWNLOAD_FOLDER: process.env.DOWNLOAD_FOLDER || "",
       FILE_BROWSE_ROOTS: process.env.FILE_BROWSE_ROOTS || "",
       PATH_MAPPINGS: process.env.PATH_MAPPINGS || "",
       AURRAL_DB_PATH: process.env.AURRAL_DB_PATH || "",
