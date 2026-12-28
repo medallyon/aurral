@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { beforeEach, test } from "vite-plus/test";
 import { resetDatabase, setupIsolatedBackend } from "../helpers/backendTestHarness.ts";
 
-const [, { db }, store, { dislikedArtists }, { getTopFavoriteArtists }] =
+const [, { db }, store, { dislikedArtists }, { getTopFavoriteArtists }, playEvents] =
   await setupIsolatedBackend(
     "discovery-track-ratings",
     () => import("../../backend/config/db-sqlite.ts"),
     () => import("../../backend/services/libraryMediaStore.ts"),
     () => import("../../backend/services/trackRatings.ts"),
     () => import("../../backend/services/discovery/favoriteArtists.ts"),
+    () => import("../../backend/services/playEventService.ts"),
   );
 
 function addArtist(name: string, trackCount: number) {
@@ -71,4 +72,24 @@ test("an artist stops seeding Discover once dislikes outweigh likes by two", () 
   rate("song", "track:Fela:1", 5);
 
   assert.deepEqual(names(dislikedArtists(userId)), ["Boards", "Enya"]);
+});
+
+test("a disliked song's plays stay in history but leave the taste profile", () => {
+  const play = (index: number) =>
+    playEvents.recordPlayEvent(userId, {
+      trackId: `song:${encodeURIComponent(`track:Boards:${index}`)}`,
+      title: `Boards ${index}`,
+      artist: "Boards",
+    });
+  rate("song", "track:Boards:0", 1);
+  rate("song", "track:Boards:1", 4);
+  play(0);
+  play(1);
+  play(2);
+  assert.equal(playEvents.getTopPlayedArtists(userId)[0]?.playcount, 2);
+
+  db.prepare("DELETE FROM subsonic_ratings").run();
+  play(0);
+  assert.equal(playEvents.getTopPlayedArtists(userId)[0]?.playcount, 3);
+  assert.equal(playEvents.getPlayHistory(userId).length, 4);
 });

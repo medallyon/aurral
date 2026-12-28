@@ -1,6 +1,6 @@
 # medallyon/aurral
 
-Fork of [lklynet/aurral](https://github.com/lklynet/aurral) with track likes and dislikes: 👍/👎 in the player, and 1 to 2 star songs left out of radio and mixes and counted against Discover seeds.
+Fork of [lklynet/aurral](https://github.com/lklynet/aurral) with track likes and dislikes: 👍/👎 in the player, and 1 to 2 star songs left out of radio and mixes, counted against Discover seeds, and kept out of your taste profile when you play them anyway. Unlike upstream's "Exclude from taste profile", which only stops plays shaping recommendations, a dislike also skips the song. Both apply to future plays only.
 
 ## Branches
 
@@ -18,12 +18,12 @@ Fork of [lklynet/aurral](https://github.com/lklynet/aurral) with track likes and
 
 The fork's code lives in its own files. Upstream files get only an import and a few lines each:
 
-| Own file                                                                                   | Seam in upstream code                                                                     |
-| ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| `backend/services/trackRatings.ts`                                                         | `radio.ts`, `discovery/mixes.ts`, `discovery/favoriteArtists.ts`, `discovery/provider.ts` |
-| `backend/routes/library/handlers/ratings.ts`                                               | `routes/library/index.ts`                                                                 |
-| `frontend/src/components/PlayerRatingButtons.tsx`                                          | `GlobalPlayerBar.tsx`, `FullscreenPlayer.tsx`, `PlayerNowPlaying.tsx`                     |
-| `frontend/src/hooks/usePlayerRating.ts`, `utils/api/{clients,endpoints}/libraryRatings.ts` | none                                                                                      |
-| `getRating`                                                                                | `services/subsonicLibraryService.ts`                                                      |
+| Own file                                                                                   | Seam in upstream code                                                                                            |
+| ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `backend/services/trackRatings.ts`                                                         | `radio.ts`, `discovery/mixes.ts`, `discovery/favoriteArtists.ts`, `discovery/provider.ts`, `playEventService.ts` |
+| `backend/routes/library/handlers/ratings.ts`                                               | `routes/library/index.ts`                                                                                        |
+| `frontend/src/components/PlayerRatingButtons.tsx`                                          | `GlobalPlayerBar.tsx`, `FullscreenPlayer.tsx`, `PlayerNowPlaying.tsx`                                            |
+| `frontend/src/hooks/usePlayerRating.ts`, `utils/api/{clients,endpoints}/libraryRatings.ts` | none                                                                                                             |
+| `getRating`                                                                                | `services/subsonicLibraryService.ts`                                                                             |
 
 Aurral plugins can't do this: they get menu actions and events, but no player buttons and no say in radio, mixes or Discover.

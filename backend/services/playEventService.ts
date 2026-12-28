@@ -1,4 +1,5 @@
 import { countsForTaste, rememberExcludedScrobble } from "./tasteExclusions.ts";
+import { isDislikedPlay } from "./trackRatings.ts";
 import * as v from "valibot";
 import { db, dbHelpers } from "../config/db-sqlite.ts";
 import { playEventQueue } from "./jobs/queues.ts";
@@ -300,7 +301,10 @@ export const recordPlayEvent = (userId: number, input: PlayEventInput = {}) => {
       normalized.playedAt,
       normalized.source,
       Date.now(),
-      Number(countsForTaste(userId, normalized.artist, normalized.title, input.playlistKey)),
+      Number(
+        countsForTaste(userId, normalized.artist, normalized.title, input.playlistKey) &&
+          !isDislikedPlay(userId, normalized.trackId),
+      ),
     );
     if (!row) throw new Error("Play event was not saved");
     enqueuePlayEventDeliveries(userId, row.id, connections);
