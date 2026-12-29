@@ -1,4 +1,5 @@
 import { db } from "../config/db-sqlite.ts";
+import { playedSongKey } from "./playedSongKey.ts";
 
 // Ratings come from the player's thumbs and from Subsonic clients alike, so both read the same rule.
 export const DISLIKED_RATING = 2;
@@ -52,6 +53,16 @@ export function dislikedSongKeys(userId: number | null) {
 
 export function dislikedTrackIds(userId: number) {
   return new Set(dislikedTrackIdsStmt.all(userId, DISLIKED_RATING).map((row) => row.id));
+}
+
+const songRatingStmt = db.prepare<[number, string], { rating: number }>(`
+  SELECT rating FROM subsonic_ratings WHERE user_id = ? AND entity_kind = 'song' AND entity_key = ?
+`);
+
+export function isDislikedPlay(userId: number, trackId: string) {
+  const key = playedSongKey(trackId);
+  const rating = key ? songRatingStmt.get(userId, key)?.rating : undefined;
+  return rating != null && rating <= DISLIKED_RATING;
 }
 
 export function dislikedArtists(userId: number) {
