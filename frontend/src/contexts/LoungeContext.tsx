@@ -27,6 +27,7 @@ import {
 } from "./audioQueueContext.ts";
 import type { QueueTrackInput } from "../utils/audioQueue.ts";
 import { useToast } from "./ToastContext.tsx";
+import { useAfterPaint } from "../hooks/useAfterPaint.ts";
 import { useWebSocketChannel } from "../hooks/useWebSocket.ts";
 import { getApiErrorMessage } from "../utils/api/errors.ts";
 import { getWebSocketClientId } from "../utils/webSocketConnection.ts";
@@ -133,8 +134,17 @@ function LoungeListenerQueueOverride({
 
 const LoungeContext = createContext<LoungeContextValue | null>(null);
 
+function resolveLoungeRole(
+  visibleLounge: LoungeSnapshot | null,
+  userId: number | null,
+): LoungeRole {
+  if (!visibleLounge || userId == null) return null;
+  return visibleLounge.hostUserId === userId ? "host" : "listener";
+}
+
 export function LoungeProvider({ children }: { children: ReactNode }) {
   const { user, isAuthenticated } = useAuth();
+  const afterPaint = useAfterPaint();
   const audio = useAudioQueue();
   const { showError, showInfo, showSuccess } = useToast();
   const [lounges, setLounges] = useState<LoungeSummary[]>([]);
@@ -148,10 +158,7 @@ export function LoungeProvider({ children }: { children: ReactNode }) {
   const userId = isAuthenticated ? (user?.id ?? 0) : null;
   const visibleLounges = userId != null ? lounges : EMPTY_LOUNGES;
   const visibleLounge = userId != null ? lounge : null;
-  let role: LoungeRole = null;
-  if (visibleLounge && userId != null) {
-    role = visibleLounge.hostUserId === userId ? "host" : "listener";
-  }
+  const role = resolveLoungeRole(visibleLounge, userId);
 
   const clockOffsetRef = useRef(0);
   const loungeRef = useRef<LoungeSnapshot | null>(visibleLounge);
@@ -246,7 +253,7 @@ export function LoungeProvider({ children }: { children: ReactNode }) {
         handleEndedMessage(message.loungeId, message.reason);
       else if (message.type === "lounge_control") handleControlMessage(message);
     },
-    { enabled: isAuthenticated && userId != null },
+    { enabled: afterPaint && isAuthenticated && userId != null },
   );
 
   const startLounge = useCallback(async () => {

@@ -21,7 +21,9 @@ import {
   refreshFreshReleases,
 } from "./freshReleases.ts";
 import { interleaveLists, mapWithConcurrency } from "./helpers.ts";
+import { leadTrack } from "./leadTrack.ts";
 import { seededRandom } from "./mixes.ts";
+import { getSongFit, rankSongs } from "./songPicks.ts";
 import { isChartPick } from "./recommendationPipeline.ts";
 import { getUserDiscovery } from "./userDiscovery.ts";
 import { playlistTaste } from "./playlistTaste.ts";
@@ -35,13 +37,12 @@ const PLAYLIST_SIZE = 30;
 const NEW_TO_YOU_POOL = PLAYLIST_SIZE * 4;
 const MIN_TRACKS = 10;
 const CONCURRENCY = 3;
-const NEW_TO_YOU_PICKS = 5;
+const NEW_TO_YOU_PICKS = 10;
 const REPEAT_ARTIST_PENALTY = 4;
 const DEEP_CUT_ARTISTS = 10;
 const DEEP_CUT_SKIP = 5;
 const DEEP_CUTS_PER_ARTIST = 3;
 const DEEP_CUT_TOP_TRACKS = 20;
-const MIN_LEAD_TRACK_MS = 60_000;
 const RELEASES_PER_ARTIST = 2;
 const RELEASE_FADE_DAYS = 14;
 const LEAD_SINGLE_DAYS = 90;
@@ -201,7 +202,8 @@ async function newToYou(
   if (!personalized) return [];
   const eligible = body.recommendations
     .filter((artist) => !isChartPick(artist))
-    .slice(0, NEW_TO_YOU_POOL);
+    .slice(0, NEW_TO_YOU_POOL)
+    .map(({ id, mbid, name }) => ({ mbid: id || mbid || null, name }));
   if (eligible.length < MIN_TRACKS) return [];
   const prev = previousKeys(previous);
   const recommendations =
@@ -219,33 +221,18 @@ async function newToYou(
           .sort((left, right) => left.score - right.score)
           .slice(0, PLAYLIST_SIZE)
           .map(({ artist }) => artist);
+  const songFit = await getSongFit(userId);
   const picks = await forEachArtist(recommendations, async (artist) => {
-    const tracks = await topTracks(
-      { name: artist.name, mbid: artist.mbid || null },
-      NEW_TO_YOU_PICKS,
-    );
-    if (!tracks.length) return [];
+    const tracks = await topTracks(artist, NEW_TO_YOU_PICKS);
     const fresh = tracks.filter((track) => !prev.songs.has(songIdentity(track)));
-    const pool = fresh.length ? fresh : tracks;
-    return pool.slice(Math.floor(random() * pool.length)).slice(0, 1);
+    return rankSongs(
+      fresh.length ? fresh : tracks,
+      (track) => track.trackMbid,
+      songFit,
+      random,
+    ).slice(0, 1);
   });
   return picks.flat();
-}
-
-type ReleaseTrack = Awaited<ReturnType<typeof getAlbumTracksByAlbumMbid>>[number];
-
-function leadTrack(tracks: ReleaseTrack[], albumName: string, singles: ReadonlySet<string>) {
-  const songs = tracks.filter((track) => track.title.trim());
-  const full = songs.filter((track) => (track.durationMs ?? 0) >= MIN_LEAD_TRACK_MS);
-  const title = (track: ReleaseTrack) => titleMatchText(track.title);
-  const album = titleMatchText(albumName);
-  return (
-    full.find((track) => singles.has(title(track))) ??
-    full.find((track) => track.popular) ??
-    full.find((track) => title(track) === album) ??
-    full[0] ??
-    songs[0]
-  );
 }
 
 // A favorite's two-week-old album outranks today's release by someone never played.
