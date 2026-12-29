@@ -4,6 +4,7 @@ import { noCache } from "../middleware/cacheHeaders.ts";
 import { requireStreamAuth } from "../middleware/guards.ts";
 import type { AppEnv } from "../middleware/requestUser.ts";
 import { validate } from "../middleware/validate.ts";
+import { LOUNGE_CONTROL_ACTIONS } from "../../lib/lounge.ts";
 import { LoungeError, loungeService } from "../services/loungeService.ts";
 import { streamQuery, streamSubsonicAudio } from "../services/subsonicTranscodeService.ts";
 import { sendViaNode } from "./shared/sendViaNode.ts";
@@ -64,6 +65,11 @@ const enqueueTrackSchema = v.object({
 
 const enqueueBatchSchema = v.object({
   tracks: v.pipe(v.array(enqueueTrackSchema), v.minLength(1), v.maxLength(10)),
+});
+
+const controlSchema = v.object({
+  action: v.picklist(LOUNGE_CONTROL_ACTIONS),
+  entryId: nonEmptyShort(128),
 });
 
 const searchQuerySchema = v.object({
@@ -176,6 +182,10 @@ export default new Hono<AppEnv>()
       body.tracks,
     );
     return c.json(result, 201);
+  })
+  .post("/:id/control", validate("json", controlSchema), (c) => {
+    loungeService.controlAsUser(c.req.param("id"), loungeActor(c).id, c.req.valid("json"));
+    return c.json({ ok: true });
   })
   .get("/:id/stream/:entryId", validate("query", streamQuery), async (c) => {
     const resolved = loungeService.resolveUserStreamEntry(

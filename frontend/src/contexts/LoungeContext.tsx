@@ -13,6 +13,7 @@ import {
 import {
   LOUNGE_CHANNEL,
   type LoungeAddedBy,
+  type LoungeControl,
   type LoungeGuestSearchResult,
   type LoungeSnapshot,
   type LoungeSummary,
@@ -29,6 +30,7 @@ import { useToast } from "./ToastContext.tsx";
 import { useWebSocketChannel } from "../hooks/useWebSocket.ts";
 import { getApiErrorMessage } from "../utils/api/errors.ts";
 import { getWebSocketClientId } from "../utils/webSocketConnection.ts";
+import { applyLoungeControl, describeLoungeControl } from "../utils/loungeControls.ts";
 
 const LoungeActiveSync = lazy(() => import("./LoungeActiveSync.tsx"));
 const loadLoungeActions = () => import("../utils/loungeActions.ts");
@@ -92,18 +94,29 @@ function extractLibraryTrackRefs(input: QueueTrackInput | QueueTrackInput[]) {
 function LoungeListenerQueueOverride({
   active,
   enqueue,
+  control,
   children,
 }: {
   active: boolean;
   enqueue: (input: QueueTrackInput | QueueTrackInput[]) => false;
+  control: (kind: "toggle" | "next") => void;
   children: ReactNode;
 }) {
   const audio = useAudioQueue();
   const audioActions = useAudioQueueActions();
-  const listenerAudio = useMemo(
-    () => (active ? { ...audio, queueNext: enqueue, addToQueue: enqueue } : audio),
-    [active, audio, enqueue],
-  );
+  const followsLounge = active && audio.activeSource?.type === "lounge";
+  // Only the player's own buttons go to the host. Actions-context callers (video cards,
+  // Wrapped, dislike) keep acting on the listener's local player.
+  const listenerAudio = useMemo(() => {
+    if (!active) return audio;
+    const routed = { ...audio, queueNext: enqueue, addToQueue: enqueue };
+    if (!followsLounge) return routed;
+    return {
+      ...routed,
+      togglePlayPause: () => control("toggle"),
+      playNext: () => control("next"),
+    };
+  }, [active, audio, control, enqueue, followsLounge]);
   const listenerAudioActions = useMemo(
     () => (active ? { ...audioActions, queueNext: enqueue, addToQueue: enqueue } : audioActions),
     [active, audioActions, enqueue],
@@ -198,6 +211,16 @@ export function LoungeProvider({ children }: { children: ReactNode }) {
     [clearMembership, showInfo],
   );
 
+  const handleControlMessage = useCallback(
+    (control: LoungeControl) => {
+      const active = loungeRef.current;
+      if (roleRef.current !== "host" || active?.id !== control.loungeId) return;
+      if (active.hostClientId !== getWebSocketClientId()) return;
+      if (applyLoungeControl(audioRef.current, control)) showInfo(describeLoungeControl(control));
+    },
+    [showInfo],
+  );
+
   useWebSocketChannel(
     LOUNGE_CHANNEL,
     (message) => {
@@ -221,6 +244,7 @@ export function LoungeProvider({ children }: { children: ReactNode }) {
       if (message.type === "lounge_state") applySnapshot(message.lounge);
       else if (message.type === "lounge_ended")
         handleEndedMessage(message.loungeId, message.reason);
+      else if (message.type === "lounge_control") handleControlMessage(message);
     },
     { enabled: isAuthenticated && userId != null },
   );
@@ -415,6 +439,31 @@ export function LoungeProvider({ children }: { children: ReactNode }) {
     [showError, showSuccess, updateActiveLounge],
   );
 
+  const sendListenerControl = useCallback(
+    (kind: "toggle" | "next") => {
+      const active = loungeRef.current;
+      const entryId = active?.playback.currentTrack?.entryId;
+      if (!active || !entryId) return;
+      // Out of step with the host, e.g. blocked autoplay: the button means this player.
+      if (kind === "toggle" && audioRef.current.isPlaying !== active.playback.isPlaying) {
+        audioRef.current.togglePlayPause();
+        return;
+      }
+      if (!active.guestQueueEnabled) {
+        showError("The host controls playback.");
+        return;
+      }
+      let action: LoungeControl["action"] = "skip";
+      if (kind === "toggle") action = active.playback.isPlaying ? "pause" : "resume";
+      loadLoungeActions()
+        .then((actions) => actions.sendLoungeControl(active.id, action, entryId))
+        .catch((error: unknown) => {
+          showError(getApiErrorMessage(error, "Couldn't reach the host."));
+        });
+    },
+    [showError],
+  );
+
   const addedByEntryId = useMemo(() => {
     if (!visibleLounge) return EMPTY_ADDED_BY;
     const map = new Map<string, LoungeAddedBy>();
@@ -485,7 +534,11 @@ export function LoungeProvider({ children }: { children: ReactNode }) {
           />
         </Suspense>
       ) : null}
-      <LoungeListenerQueueOverride active={role === "listener"} enqueue={enqueueQueueInputs}>
+      <LoungeListenerQueueOverride
+        active={role === "listener"}
+        enqueue={enqueueQueueInputs}
+        control={sendListenerControl}
+      >
         {children}
       </LoungeListenerQueueOverride>
     </LoungeContext.Provider>

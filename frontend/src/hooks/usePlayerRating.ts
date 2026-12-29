@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useAudioQueue } from "../contexts/audioQueueContext";
+import { useAudioQueueActions } from "../contexts/audioQueueContext";
 import { useToast } from "../contexts/ToastContext.tsx";
 import { queryClient } from "../queryClient.ts";
 import {
@@ -17,7 +17,7 @@ const RATEABLE_ID = /^(song|flow-song|shared-song):/;
 
 export function usePlayerRating(target: { id: string; name: string } | null) {
   const toast = useToast();
-  const { playNext } = useAudioQueue();
+  const { playNext } = useAudioQueueActions();
   const [pending, setPending] = useState(false);
   const id = target && RATEABLE_ID.test(target.id) ? target.id : null;
   const options = libraryRatingQueryOptions(id ?? "none");

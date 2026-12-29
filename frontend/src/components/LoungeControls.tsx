@@ -370,12 +370,12 @@ function HostLoungeControls({
         <p className="lounge-section__note">{tunnel.note}</p>
       )}
       <label className="lounge-toggle-row" htmlFor={toggleId}>
-        <span>Allow listeners to add tracks</span>
+        <span>Allow listeners to add tracks and control playback</span>
         <PillToggle
           id={toggleId}
           checked={guestQueueEnabled}
           onChange={onToggleQueue}
-          aria-label="Allow listeners to add tracks"
+          aria-label="Allow listeners to add tracks and control playback"
         />
       </label>
     </>
@@ -484,7 +484,7 @@ export function LoungeQueuePanelHeader() {
         <ListenerSearchBox key={lounge.id} loungeId={lounge.id} />
       ) : null}
       {role === "listener" && !lounge.guestQueueEnabled ? (
-        <p className="lounge-section__note">The host locked the queue.</p>
+        <p className="lounge-section__note">The host locked the queue and playback.</p>
       ) : null}
     </section>
   );

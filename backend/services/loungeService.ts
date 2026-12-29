@@ -22,6 +22,8 @@ import {
   type LoungeBrowseArtist,
   type LoungeBrowseTrack,
   type LoungeColorSlot,
+  type LoungeControl,
+  type LoungeControlAction,
   type LoungeEndReason,
   type LoungeGuestSearchResult,
   type LoungeParticipant,
@@ -494,6 +496,7 @@ type LoungeManagerHooks = {
   onBroadcastUserState?: (userId: number, snapshot: LoungeSnapshot) => void;
   onNotifyUserEnded?: (userId: number, loungeId: string, reason: LoungeEndReason) => void;
   onBroadcastListChanged?: (lounges: LoungeSummary[]) => void;
+  onSendHostControl?: (hostUserId: number, control: LoungeControl) => void;
   onShareListenerChanged?: () => void;
   isClientConnected?: (clientId: string, userId: number) => boolean;
 };
@@ -1275,6 +1278,31 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
     };
   };
 
+  const controlAsUser = (
+    loungeId: string,
+    userId: number,
+    input: { action: LoungeControlAction; entryId: string },
+  ) => {
+    const lounge = requireLoungeById(loungeId);
+    const participantId = lounge.userParticipantIds.get(userId);
+    const participant = participantId ? lounge.participants.get(participantId) : null;
+    if (!participant) {
+      throw new LoungeError(403, "not_in_lounge", "Join the Lounge first to control playback.");
+    }
+    if (participant.kind !== "host" && !lounge.guestQueueEnabled) {
+      throw new LoungeError(403, "controls_locked", "The host controls playback.");
+    }
+    if (lounge.playback.currentTrack?.entryId !== input.entryId) {
+      throw new LoungeError(409, "track_changed", "The host's track already changed.");
+    }
+    hooks.onSendHostControl?.(lounge.hostUserId, {
+      loungeId: lounge.id,
+      action: input.action,
+      entryId: input.entryId,
+      by: participant.name,
+    });
+  };
+
   const getPublicInfoByToken = (shareToken: string) => {
     const loungeId = loungeIdByToken.get(shareToken);
     if (!loungeId) return null;
@@ -1618,6 +1646,7 @@ export function createLoungeManager(hooks: LoungeManagerHooks = {}) {
     removeQueuedTrack,
     enqueueAsUser,
     enqueueBatchAsUser,
+    controlAsUser,
     searchAsUser,
     getPublicInfoByToken,
     joinAsGuest,
@@ -1646,6 +1675,8 @@ export const loungeService = createLoungeManager({
   onNotifyUserEnded: (userId, loungeId, reason) =>
     loungeTransport.onNotifyUserEnded?.(userId, loungeId, reason),
   onBroadcastListChanged: (lounges) => loungeTransport.onBroadcastListChanged?.(lounges),
+  onSendHostControl: (hostUserId, control) =>
+    loungeTransport.onSendHostControl?.(hostUserId, control),
   isClientConnected: (clientId, userId) =>
     loungeTransport.isClientConnected ? loungeTransport.isClientConnected(clientId, userId) : true,
 });

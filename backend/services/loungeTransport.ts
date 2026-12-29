@@ -1,10 +1,16 @@
-import type { LoungeEndReason, LoungeSnapshot, LoungeSummary } from "../../lib/lounge.ts";
+import type {
+  LoungeControl,
+  LoungeEndReason,
+  LoungeSnapshot,
+  LoungeSummary,
+} from "../../lib/lounge.ts";
 
 type LoungeTransportHooks = {
   onShareListenerChanged?: () => void;
   onBroadcastUserState?: (userId: number, snapshot: LoungeSnapshot) => void;
   onNotifyUserEnded?: (userId: number, loungeId: string, reason: LoungeEndReason) => void;
   onBroadcastListChanged?: (lounges: LoungeSummary[]) => void;
+  onSendHostControl?: (hostUserId: number, control: LoungeControl) => void;
   onDisconnectUser?: (userId: number) => void;
   isClientConnected?: (clientId: string, userId: number) => boolean;
   getInitialStateForUser?: (userId: number) => {

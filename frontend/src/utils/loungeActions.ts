@@ -1,5 +1,5 @@
 import { parseResponse } from "hono/client";
-import type { LoungeSnapshot } from "../../../lib/lounge.ts";
+import type { LoungeControlAction, LoungeSnapshot } from "../../../lib/lounge.ts";
 import { loungeClient } from "./api/clients/lounge.ts";
 import { isAutoplayEntry, type QueueEntry } from "./audioQueue.ts";
 import { waitForWebSocketClientId } from "./webSocketConnection.ts";
@@ -153,5 +153,11 @@ export async function enqueueLoungeTracks(
       param: { id },
       json: { tracks },
     }),
+  );
+}
+
+export async function sendLoungeControl(id: string, action: LoungeControlAction, entryId: string) {
+  await parseResponse(
+    loungeClient[":id"].control.$post({ param: { id }, json: { action, entryId } }),
   );
 }

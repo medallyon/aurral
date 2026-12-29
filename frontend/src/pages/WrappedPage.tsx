@@ -18,7 +18,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { parseResponse } from "hono/client";
 import { useAuth } from "../contexts/AuthContext";
 import { canShareFiles } from "../utils/browserCapabilities.ts";
-import { useAudioQueue } from "../contexts/audioQueueContext";
+import { useAudioQueue, useAudioQueueActions } from "../contexts/audioQueueContext";
 import { useToast } from "../contexts/ToastContext";
 import { wrappedClient } from "../utils/api/clients/wrapped.ts";
 import { getApiErrorText } from "../utils/api/errors.ts";
@@ -364,11 +364,12 @@ function useSoundtrack(src: string | null, seek: number | null, muted: boolean, 
   const startAt = useRef(0);
   const cut = useRef(0);
   const [current, setCurrent] = useState<string | null>(null);
-  const queue = useAudioQueue();
-  const queueRef = useRef(queue);
+  const { isPlaying } = useAudioQueue();
+  const { togglePlayPause } = useAudioQueueActions();
+  const queueRef = useRef({ isPlaying, togglePlayPause });
   const vintageRef = useRef(vintage);
   useEffect(() => {
-    queueRef.current = queue;
+    queueRef.current = { isPlaying, togglePlayPause };
     vintageRef.current = vintage;
   });
 

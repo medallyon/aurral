@@ -141,11 +141,23 @@ export type LoungeAlbumDetail = {
 
 export type LoungeEndReason = "ended" | "kicked" | "host_disconnected";
 
+export const LOUNGE_CONTROL_ACTIONS = ["pause", "resume", "skip"] as const;
+export type LoungeControlAction = (typeof LOUNGE_CONTROL_ACTIONS)[number];
+
+// A listener's request, applied by the host's tab only while it still plays entryId.
+export type LoungeControl = {
+  loungeId: string;
+  action: LoungeControlAction;
+  entryId: string;
+  by: string;
+};
+
 export type LoungeChannelPayload =
   | { type: "lounge_sync"; lounges: LoungeSummary[]; current: LoungeSnapshot | null }
   | { type: "lounge_state"; lounge: LoungeSnapshot }
   | { type: "lounge_ended"; loungeId: string; reason: LoungeEndReason }
-  | { type: "lounge_list_changed"; lounges: LoungeSummary[] };
+  | { type: "lounge_list_changed"; lounges: LoungeSummary[] }
+  | ({ type: "lounge_control" } & LoungeControl);
 
 const inLibrary = (track: LoungeTrack) => Boolean(track.libraryAlbumId && track.libraryTrackId);
 

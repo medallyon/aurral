@@ -25,5 +25,6 @@ The fork's code lives in its own files. Upstream files get only an import and a 
 | `frontend/src/components/PlayerRatingButtons.tsx`                                          | `GlobalPlayerBar.tsx`, `FullscreenPlayer.tsx`, `PlayerNowPlaying.tsx`                     |
 | `frontend/src/hooks/usePlayerRating.ts`, `utils/api/{clients,endpoints}/libraryRatings.ts` | none                                                                                      |
 | `getRating`                                                                                | `services/subsonicLibraryService.ts`                                                      |
+| `frontend/src/utils/loungeControls.ts` (listeners pause, resume and skip)                  | `loungeService.ts`, `routes/lounge.ts`, `LoungeContext.tsx`, `lib/lounge.ts`              |
 
 Aurral plugins can't do this: they get menu actions and events, but no player buttons and no say in radio, mixes or Discover.

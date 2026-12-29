@@ -573,5 +573,12 @@ bindLoungeTransport({
   onBroadcastListChanged: (lounges) => {
     websocketService.broadcast(LOUNGE_CHANNEL, { type: "lounge_list_changed", lounges });
   },
+  onSendHostControl: (hostUserId, control) => {
+    websocketService.broadcast(
+      LOUNGE_CHANNEL,
+      { type: "lounge_control", ...control },
+      { userId: hostUserId },
+    );
+  },
   isClientConnected: (clientId, userId) => websocketService.hasConnectedClient(clientId, userId),
 });
